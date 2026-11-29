@@ -79,6 +79,9 @@ func (m *Manager) StopAutoRefresh() {
 	if m == nil {
 		return
 	}
+	if m.quotaSampler != nil {
+		m.quotaSampler.stop()
+	}
 	m.mu.Lock()
 	cancel := m.refreshCancel
 	m.refreshCancel = nil

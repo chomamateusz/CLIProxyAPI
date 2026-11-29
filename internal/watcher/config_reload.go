@@ -3,6 +3,8 @@
 package watcher
 
 import (
+	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"time"
@@ -56,7 +58,11 @@ func (w *Watcher) reloadConfigIfChanged() {
 
 	data, err := config.ReadConfigFile(w.configPath)
 	if err != nil {
-		log.Errorf("failed to read config file for hash check: %v", err)
+		if errors.Is(err, os.ErrNotExist) {
+			log.Debug("config file absent; retaining current configuration")
+		} else {
+			log.Errorf("failed to read config file for hash check: %v", err)
+		}
 		return
 	}
 	if len(data) == 0 {

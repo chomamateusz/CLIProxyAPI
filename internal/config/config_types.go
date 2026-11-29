@@ -579,8 +579,10 @@ type QuotaExceeded struct {
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
 	// Strategy selects the credential selection strategy.
-	// Supported values: "round-robin" (default), "weighted-round-robin", "fill-first", "nearest-reset", "most-used".
+	// Supported values: "round-robin" (default), "weighted-round-robin", "fill-first", "nearest-reset", "most-used", "use-or-lose".
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
+
+	UseOrLose UseOrLoseConfig `yaml:"use-or-lose,omitempty" json:"use-or-lose,omitempty"`
 
 	// SessionAffinity enables universal session-sticky routing for all clients.
 	// Explicit Claude Code, Codex, OpenCode, pi, and generic (X-Session-ID) session headers
@@ -591,7 +593,7 @@ type RoutingConfig struct {
 	// compaction replaces all earlier turns with a summary should send X-Session-ID (or
 	// another explicit session ID), or affinity starts a new binding at every compaction.
 	// Automatic failover is always enabled when bound auth becomes unavailable.
-	SessionAffinity bool `yaml:"session-affinity,omitempty" json:"session-affinity,omitempty"`
+	SessionAffinity bool `yaml:"session-affinity" json:"session-affinity"`
 
 	// SessionAffinityTTL specifies how long session-to-auth bindings are retained.
 	// Default: 1h. Accepts duration strings like "30m", "1h", "2h30m".

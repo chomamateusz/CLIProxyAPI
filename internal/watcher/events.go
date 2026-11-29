@@ -34,7 +34,7 @@ func (w *Watcher) start(ctx context.Context) error {
 		return errAddConfig
 	}
 	configInfo, _ := os.Stat(w.configPath)
-	configIsSymlink, configTarget := configSymlinkTarget(w.configPath)
+	configIsSymlink, configTargetDir := configSymlinkTargetDir(w.configPath)
 	log.Debugf("watching config file: %s", w.configPath)
 
 	authDir := w.currentAuthDir()
@@ -66,11 +66,11 @@ func (w *Watcher) start(ctx context.Context) error {
 
 	w.started = true
 	w.watchedConfigFile = w.configPath
-	w.watchedConfigTarget = configTarget
 	w.watchedConfigIsSymlink = configIsSymlink
 	w.watchedConfigInfo = configInfo
 	w.watchedConfigDir = watchedConfigDir
 	w.watchedAuthDir = authDir
+	w.syncConfigTargetDirWatchLocked(configTargetDir)
 	w.watchMu.Unlock()
 
 	go w.processEvents(ctx)
@@ -79,19 +79,44 @@ func (w *Watcher) start(ctx context.Context) error {
 	return nil
 }
 
-func configSymlinkTarget(path string) (bool, string) {
+func configSymlinkTargetDir(path string) (bool, string) {
 	linfo, errLstat := os.Lstat(path)
 	if errLstat != nil || linfo.Mode()&os.ModeSymlink == 0 {
 		return false, ""
 	}
-	link, errReadlink := os.Readlink(path)
-	if errReadlink != nil || strings.TrimSpace(link) == "" {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return true, filepath.Dir(resolved)
+	}
+	link, err := os.Readlink(path)
+	if err != nil {
 		return true, ""
 	}
 	if !filepath.IsAbs(link) {
 		link = filepath.Join(filepath.Dir(path), link)
 	}
-	return true, filepath.Clean(link)
+	return true, filepath.Dir(link)
+}
+
+func (w *Watcher) syncConfigTargetDirWatchLocked(dir string) {
+	previous := w.watchedConfigTargetDir
+	if dir == previous || w.sameNormalizedAuthPath(dir, previous) {
+		return
+	}
+	shared := func(path string) bool {
+		return w.sameNormalizedAuthPath(path, w.watchedConfigDir) || w.sameNormalizedAuthPath(path, w.watchedAuthDir)
+	}
+	if dir != "" && !shared(dir) {
+		if err := w.watcher.Add(dir); err != nil {
+			log.Warnf("failed to watch config symlink target directory %s: %v", dir, err)
+			return
+		}
+	}
+	if previous != "" && !shared(previous) {
+		if err := w.watcher.Remove(previous); err != nil {
+			log.Debugf("failed to remove previous config symlink target directory watch %s: %v", previous, err)
+		}
+	}
+	w.watchedConfigTargetDir = dir
 }
 
 func (w *Watcher) removeConfigFileWatchLocked() {
@@ -100,13 +125,7 @@ func (w *Watcher) removeConfigFileWatchLocked() {
 			log.Debugf("failed to remove previous config file watch %s: %v", w.watchedConfigFile, errRemove)
 		}
 	}
-	if w.watchedConfigTarget != "" && !w.sameNormalizedAuthPath(w.watchedConfigTarget, w.watchedConfigFile) {
-		if errRemoveTarget := w.watcher.Remove(w.watchedConfigTarget); errRemoveTarget != nil {
-			log.Debugf("failed to remove previous config symlink target watch %s: %v", w.watchedConfigTarget, errRemoveTarget)
-		}
-	}
 	w.watchedConfigFile = ""
-	w.watchedConfigTarget = ""
 	w.watchedConfigInfo = nil
 }
 
@@ -115,30 +134,27 @@ func (w *Watcher) refreshConfigFileWatch() bool {
 		return false
 	}
 	curInfo, errStat := os.Stat(w.configPath)
-	curIsSymlink, curTarget := configSymlinkTarget(w.configPath)
+	curIsSymlink, curTargetDir := configSymlinkTargetDir(w.configPath)
 	w.watchMu.Lock()
 	defer w.watchMu.Unlock()
 	if !w.started || w.stopped.Load() || w.watcher == nil {
 		return errStat == nil
 	}
+	w.watchedConfigIsSymlink = curIsSymlink
+	w.syncConfigTargetDirWatchLocked(curTargetDir)
 	if errStat != nil {
 		w.removeConfigFileWatchLocked()
-		w.watchedConfigIsSymlink = curIsSymlink
 		return false
 	}
 	if w.watchedConfigFile != "" && w.watchedConfigInfo != nil && os.SameFile(w.watchedConfigInfo, curInfo) {
-		w.watchedConfigIsSymlink = curIsSymlink
 		return true
 	}
 	w.removeConfigFileWatchLocked()
 	if errAdd := w.watcher.Add(w.configPath); errAdd != nil {
 		log.Debugf("failed to re-watch config file %s: %v", w.configPath, errAdd)
-		w.watchedConfigIsSymlink = curIsSymlink
 		return true
 	}
 	w.watchedConfigFile = w.configPath
-	w.watchedConfigTarget = curTarget
-	w.watchedConfigIsSymlink = curIsSymlink
 	w.watchedConfigInfo = curInfo
 	log.Debugf("re-attached config file watch: %s", w.configPath)
 	return true
@@ -154,9 +170,10 @@ func (w *Watcher) configSymlinkChangedInDir(normalizedName string, op fsnotify.O
 	w.watchMu.Lock()
 	isSymlink := w.watchedConfigIsSymlink
 	configDir := w.watchedConfigDir
+	targetDir := w.watchedConfigTargetDir
 	prevInfo := w.watchedConfigInfo
 	w.watchMu.Unlock()
-	if !isSymlink || configDir == "" || !w.isPathInAuthDir(normalizedName, configDir) {
+	if !isSymlink || (!w.isPathInAuthDir(normalizedName, configDir) && !w.isPathInAuthDir(normalizedName, targetDir)) {
 		return false
 	}
 	curInfo, errStat := os.Stat(w.configPath)
@@ -180,7 +197,7 @@ func (w *Watcher) syncAuthDirWatch() {
 	if oldWatched == target {
 		return
 	}
-	if oldWatched != "" && !w.sameNormalizedAuthPath(oldWatched, w.watchedConfigDir) && !w.sameNormalizedAuthPath(oldWatched, w.configPath) && !w.sameNormalizedAuthPath(oldWatched, target) {
+	if oldWatched != "" && !w.sameNormalizedAuthPath(oldWatched, w.watchedConfigDir) && !w.sameNormalizedAuthPath(oldWatched, w.watchedConfigTargetDir) && !w.sameNormalizedAuthPath(oldWatched, w.configPath) && !w.sameNormalizedAuthPath(oldWatched, target) {
 		if errRemove := w.watcher.Remove(oldWatched); errRemove != nil {
 			log.Debugf("failed to remove previous auth directory watch %s: %v", oldWatched, errRemove)
 		}

@@ -325,6 +325,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	}
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(auth.ID)
+	m.quotaSamplerAuthChanged(auth)
 	m.hook.OnAuthRegistered(ctx, auth.Clone())
 	if cooldownStateChanged {
 		m.persistCooldownStates(context.Background())
@@ -453,6 +454,7 @@ func (m *Manager) finishAuthUpdate(ctx context.Context, committed *Auth, persist
 	}
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(committed.ID)
+	m.quotaSamplerAuthChanged(committed)
 	m.hook.OnAuthUpdated(ctx, committed.Clone())
 	if persistCooldown {
 		m.persistCooldownStates(context.Background())
@@ -564,6 +566,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	auth.Success = existing.Success
 	auth.Failed = existing.Failed
 	auth.recentRequests = existing.recentRequests
+	auth.lastRequestAt = existing.lastRequestAt
 	auth.antigravityEnumRegistration = existing.antigravityEnumRegistration
 	if existing.CopilotCatalog != nil || auth.CopilotCatalog != nil {
 		// An unversioned file reload or stale clone cannot replace newer discovery.
@@ -587,7 +590,15 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if existingVersion == 0 {
 		existingVersion = 1
 	}
-	credChanged := CredentialsChanged(existing, auth)
+	accountChanged := quotaAccountChanged(existing, auth)
+	credChanged := CredentialsChanged(existing, auth) || accountChanged
+	if accountChanged {
+		auth.sampledQuota = QuotaState{}
+		auth.sampledFable = false
+	} else {
+		auth.sampledQuota = existing.sampledQuota.Clone()
+		auth.sampledFable = existing.sampledFable
+	}
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
 	} else {
@@ -883,6 +894,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	if existing.Generation >= auth.Generation {
 		auth.Generation = existing.Generation + 1
+	}
+	if accountChanged {
+		clearQuotaObservations(auth)
 	}
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
@@ -1284,6 +1298,7 @@ func (m *Manager) Load(ctx context.Context) error {
 	}
 	m.structuralEpoch.Add(1)
 	m.syncScheduler()
+	m.wakeQuotaSampler()
 	return nil
 }
 

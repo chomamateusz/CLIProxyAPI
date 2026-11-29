@@ -1535,7 +1535,7 @@ func isStateBlockedByQuotaOrAuth(unavailable bool, quota QuotaState, nextRetryAf
 }
 
 func (s *SessionAffinitySelector) shouldPreserveBindingWhenUnavailable(ctx context.Context, candidates []*Auth, model string, opts cliproxyexecutor.Options, authID string, now time.Time) bool {
-	if s == nil || (!s.rebindOnQuotaOnly && !s.rebindOnNever) || authID == "" {
+	if s == nil || !s.preservesTransientFailures() || authID == "" {
 		return false
 	}
 	if ctx != nil {
@@ -1544,6 +1544,9 @@ func (s *SessionAffinitySelector) shouldPreserveBindingWhenUnavailable(ctx conte
 			_, ok := transientAuthIDs[authID]
 			return ok
 		}
+	}
+	if _, useOrLose := s.fallback.(*UseOrLoseSelector); useOrLose {
+		return false
 	}
 	for _, candidate := range candidates {
 		if candidate != nil && candidate.ID == authID {
@@ -1621,9 +1624,7 @@ func (s *SessionAffinitySelector) Trees() *cliproxysession.InMemorySessionTreeSt
 // matcher before retaining the legacy derived/hash fallback behavior.
 //
 // An established binding outranks credential priority: a bound credential that is still
-// available is reused even when a higher-priority credential recovers. Credential priority
-// applies to cold bindings, requests without a session, and genuine bound-credential
-// failover, so the fallback selector only ever receives the highest available priority tier.
+// available is reused even when a higher-priority credential recovers.
 //
 // Note: The cache key includes provider, session ID, and model to handle cases where
 // a session uses multiple models (e.g., gemini-2.5-pro and gemini-3-flash-preview)
@@ -1639,7 +1640,24 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	// Local bindings complete inside Pick; failed selections release speculative credit.
 	defer func() { reservation.finish(selected != nil && errPick == nil) }()
 	auths = filterCredentialCandidates(ctx, auths)
-	if isQuotaSelector(s.fallback) {
+	useOrLose, useOrLoseFallback := s.fallback.(*UseOrLoseSelector)
+	if useOrLoseFallback {
+		if !s.rebindOnNever {
+			now := time.Now()
+			var err error
+			auths, err = getSelectorAvailableAuthsAcrossPriorities(ctx, auths, provider, model, now)
+			if err != nil {
+				return nil, err
+			}
+			samples := make(map[*Auth]useOrLoseSample, len(auths))
+			for _, auth := range auths {
+				if auth != nil {
+					samples[auth] = useOrLose.sampleFor(auth, useOrLoseSelectionModel(ctx, auth, model), now)
+				}
+			}
+			auths = preferUseOrLoseRoom(auths, samples)
+		}
+	} else if isQuotaSelector(s.fallback) {
 		auths = preferQuotaCapacity(auths, model, time.Now())
 	}
 	entry := selectorLogEntry(ctx)
@@ -1690,6 +1708,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		availabilityCandidates = positiveWeightAuths(auths)
 	}
 	if primaryID == "" {
+		if s.rebindOnNever && useOrLoseFallback {
+			return useOrLose.Pick(ctx, provider, model, opts, availabilityCandidates)
+		}
 		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
 		if errAvailable != nil {
 			return nil, errAvailable
@@ -1698,13 +1719,11 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
 	}
 
-	// A single availability pass serves both lookups: the bound credential is validated against
-	// every priority tier, while the fallback selector keeps seeing only the highest tier.
 	available, err := getSelectorAvailableAuthsAcrossPriorities(ctx, availabilityCandidates, provider, model, now)
 	if err != nil && !s.rebindOnNever {
 		return nil, err
 	}
-	fallbackAuths := highestPriorityAuths(available)
+	fallbackAuths := s.affinityFallbackCandidates(available)
 
 	modelKey := canonicalModelKey(model)
 	cacheKey := provider + "::" + primaryID + "::" + modelKey
@@ -1744,6 +1763,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		for _, auth := range available {
 			if auth.ID == cachedAuthID {
 				bind(auth.ID, true)
+				s.logUseOrLoseAffinity(ctx, auth, model, now)
 				entry.Infof("session-affinity: cache hit | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
 				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 			}
@@ -1791,6 +1811,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			for _, auth := range available {
 				if auth.ID == parentAuthID {
 					bind(auth.ID, true)
+					s.logUseOrLoseAffinity(ctx, auth, model, now)
 					entry.Infof("session-affinity: guardian inherited parent binding | session=%s parent=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), auth.ID, provider, model)
 					return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 				}
@@ -1804,6 +1825,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				if auth.ID == cachedAuthID {
 					if !isSubagent || s.subagentAffinity {
 						bind(auth.ID, true)
+						s.logUseOrLoseAffinity(ctx, auth, model, now)
 						if isFork {
 							entry.Infof("session-affinity: fork cache hit | session=%s parent=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), auth.ID, provider, model)
 						} else {
@@ -1851,6 +1873,13 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		entry.Infof("session-affinity: cache miss, new binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
 	}
 	return auth, nil
+}
+
+func (s *SessionAffinitySelector) affinityFallbackCandidates(available []*Auth) []*Auth {
+	if _, useOrLose := s.fallback.(*UseOrLoseSelector); s.rebindOnNever && useOrLose {
+		return available
+	}
+	return highestPriorityAuths(available)
 }
 
 func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, entry *log.Entry, reservation **weightedReservation) (*Auth, bool, error) {
@@ -1926,6 +1955,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 				}
 				entry.Infof("session-affinity: LCP cache hit | session=%s prefix=%d auth=%s provider=%s model=%s", truncateSessionID(match.SessionID), match.PrefixLength, auth.ID, provider, model)
 			}
+			s.logUseOrLoseAffinity(ctx, auth, model, now)
 			picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, reservation)
 			return picked, true, errPick
 		}
@@ -1965,7 +1995,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	if errAvailable != nil {
 		return nil, true, errAvailable
 	}
-	fallbackAuths := highestPriorityAuths(available)
+	fallbackAuths := s.affinityFallbackCandidates(available)
 	auth, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
 	if errPick != nil {
 		return nil, true, errPick
@@ -2301,7 +2331,7 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		// selected credential is unhealthy, so preserve both explicit and LCP bindings.
 		return
 	}
-	if !res.Success && (s.rebindOnNever || (s.rebindOnQuotaOnly && !shouldRebindSessionAffinityOnError(res.Error))) {
+	if !res.Success && (s.rebindOnNever || (s.preservesTransientFailures() && !shouldRebindSessionAffinityOnError(res.Error))) {
 		// Under session-affinity-rebind-on: never (or quota on transient failures),
 		// keep the session bound to its original credential.
 		return

@@ -39,7 +39,7 @@ type Watcher struct {
 	watchMu                    sync.Mutex
 	started                    bool
 	watchedConfigFile          string
-	watchedConfigTarget        string
+	watchedConfigTargetDir     string
 	watchedConfigIsSymlink     bool
 	watchedConfigInfo          os.FileInfo
 	watchedConfigDir           string
