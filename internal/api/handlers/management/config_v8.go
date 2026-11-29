@@ -217,6 +217,10 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
+	if stripsRetainedClientKeyPolicy(onDisk.Bytes(), next) {
+		c.JSON(http.StatusConflict, gin.H{"error": "api_key_policies_present"})
+		return
+	}
 	normalized, _, finalCommented, errNormalize := config.NormalizeConfigLayoutSilent(data, true)
 	if errNormalize != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errNormalize.Error()})
