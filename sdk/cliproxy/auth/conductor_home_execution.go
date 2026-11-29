@@ -256,6 +256,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 		execCtx = m.WithAuthTransport(execCtx, auth)
 		// Home owns credential availability; execute its dispatch without local state filtering.
 		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(auth, routeModel)
+		models = filterPolicyExecutionModels(execCtx, responseAlias, models)
 		if aliasResult.ForceMapping && responseAlias != "" {
 			aliasResult.OriginalAlias = responseAlias
 		}

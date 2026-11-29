@@ -1390,6 +1390,31 @@ func TestCodexAlphaSearchOptInAPIKeyResolvesModelAlias(t *testing.T) {
 	}
 }
 
+func TestCodexAlphaSearchCredentialAliasRespectsExcludedModel(t *testing.T) {
+	server := newTestServer(t)
+	executor := &codexSearchCaptureExecutor{}
+	server.handlers.AuthManager.RegisterExecutor(executor)
+	server.handlers.AuthManager.SetConfig(&proxyconfig.Config{CodexKey: []proxyconfig.CodexKey{{
+		APIKey: "codex-alpha-key", Prefix: "vendor", BaseURL: "https://codex.example.com/v1", AlphaSearch: true,
+		Models: []proxyconfig.CodexModel{{Name: "gpt-5.6-sol", Alias: "sol-alias"}},
+	}}})
+	credential := &auth.Auth{ID: "codex-alpha-excluded-alias", Provider: "codex", Prefix: "vendor", Status: auth.StatusActive, Attributes: map[string]string{
+		auth.AttributeAPIKey: "codex-alpha-key", auth.AttributeCodexAlphaSearch: "true", "base_url": "https://codex.example.com/v1",
+	}}
+	if _, err := server.handlers.AuthManager.Register(context.Background(), credential); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(credential.ID, credential.Provider, []*registry.ModelInfo{{ID: "vendor/sol-alias"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(credential.ID) })
+	server.accessManager.SetProviders([]sdkaccess.Provider{keyPolicyAccessProvider{policy: &sdkaccess.KeyPolicy{ExcludedModels: []string{"gpt-5.6-sol"}}}})
+	req := httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(`{"model":"vendor/sol-alias","commands":{"search_query":[{"q":"golang"}]}}`))
+	rec := httptest.NewRecorder()
+	server.engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || executor.request != nil {
+		t.Fatalf("status = %d, forwarded = %t", rec.Code, executor.request != nil)
+	}
+}
+
 func TestRewriteCodexAlphaSearchModel(t *testing.T) {
 	original := []byte(`{"id":"search-1","model":"vendor/gpt-5.6-sol","commands":{"search_query":[{"q":"golang"}]}}`)
 	rewritten := rewriteCodexAlphaSearchModel(original, "gpt-5.6-sol")
@@ -4072,4 +4097,48 @@ func testServerResponsesWebsocketReauthorizesEachTurn(t *testing.T, requestLog b
 			t.Error("expected a completed request log for the revoked credential")
 		}
 	})
+}
+
+func TestTunnelRejectsExpiredIssuedKey(t *testing.T) {
+	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{
+		APIKeys: []string{"k-expired", "k-live"},
+		APIKeyPolicies: []sdkaccess.KeyPolicy{{
+			Key: "k-expired", IssuedBy: "issuer-fixture", ExpiresAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		}},
+	}}
+	server := newTestTunnelAPIServer(t, cfg)
+	t.Cleanup(server.tunnelHub.Close)
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	tunnel := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/tunnel?role=client&uuid=expiry-fixture&name=ExpiryFixture"
+	for _, tc := range []struct{ name, key string }{{"expired", "k-expired"}, {"missing", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := http.Header{}
+			if tc.key != "" {
+				headers.Set("Authorization", "Bearer "+tc.key)
+			}
+			conn, res, err := websocket.DefaultDialer.Dial(tunnel, headers)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if res == nil {
+				t.Fatalf("expected HTTP rejection, got %v", err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", res.StatusCode)
+			}
+		})
+	}
+	conn, res, err := websocket.DefaultDialer.Dial(tunnel+"&key=k-live", nil)
+	if res != nil {
+		defer res.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("live key tunnel did not upgrade: %v", err)
+	}
+	defer conn.Close()
+	if res == nil || res.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatal("live key tunnel did not return 101")
+	}
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/gemini"
@@ -95,7 +96,7 @@ func (s *Server) setupRoutes() {
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
 	}
 
-	s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
+	s.engine.GET("/v1/tunnel", AuthMiddleware(s.accessManager), s.handleWebsocketTunnel)
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodTrace, http.MethodConnect} {
 		s.engine.Handle(method, "/v1/tunnel", s.handleWebsocketTunnel)
 	}
@@ -406,6 +407,12 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errRoute, http.StatusServiceUnavailable), gin.H{"error": errRoute.Error()})
 		return
 	}
+	if policy := access.KeyPolicyFromContext(ctx); policy != nil {
+		if selectionModel == "" && (len(policy.Models) != 0 || len(policy.ExcludedModels) != 0) || !policy.AllowsModelRoute(strings.TrimSpace(routing.Model), selectionModel) || !policy.AllowsModel(selectionModel) {
+			c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": "permission_error", "code": "model_not_allowed", "message": "model is not allowed for this API key"}})
+			return
+		}
+	}
 	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body}
 	var selection *auth.HomeDispatchSelection
 	var selected *auth.Auth
@@ -431,6 +438,16 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Codex auth unavailable"})
 		return
+	}
+	if policy := access.KeyPolicyFromContext(ctx); policy != nil {
+		resolved := s.handlers.AuthManager.ResolveExecutionModel(selected, selectionModel)
+		if !policy.AllowsModelRoute(strings.TrimSpace(routing.Model), resolved) {
+			if selection != nil {
+				selection.End("policy_rejected")
+			}
+			c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": "permission_error", "code": "model_not_allowed", "message": "model is not allowed for this API key"}})
+			return
+		}
 	}
 	if selection != nil && selection.CanonicalSessionID != "" {
 		meta := logging.GetClientRequestMetadata(ctx)
@@ -631,7 +648,11 @@ func (s *Server) handleWebsocketTunnel(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "tunnel hub unavailable"})
 		return
 	}
-	s.tunnelHub.ServeHTTP(c.Writer, c.Request)
+	if c.Request.Method == http.MethodGet {
+		s.tunnelHub.ServeAuthenticatedHTTP(c.Writer, c.Request, c.GetString("userApiKey"))
+	} else {
+		s.tunnelHub.ServeHTTP(c.Writer, c.Request)
+	}
 	c.Abort()
 }
 

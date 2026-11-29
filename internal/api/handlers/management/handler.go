@@ -346,7 +346,6 @@ func (h *Handler) SetPostAuthPersistHook(hook coreauth.PostAuthHook) {
 }
 
 // Middleware enforces access control for management endpoints.
-// All requests (local and remote) require a valid management key.
 // Additionally, remote access requires allow-remote-management=true.
 func (h *Handler) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -373,9 +372,15 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 		}
 
 		snapshot := h.managementAuthSnapshot()
-		allowed, statusCode, errMsg := h.authenticateManagementKey(snapshot, clientIP, localClient, provided)
+		principal := managementPrincipal{Kind: "management", Name: "management"}
+		allowed, statusCode, errMsg := h.authenticateManagementKey(snapshot, clientIP, localClient, provided, &principal)
 		if !allowed {
 			c.AbortWithStatusJSON(statusCode, gin.H{"error": errMsg})
+			return
+		}
+		c.Set(managementPrincipalKey, principal)
+		if !principal.allows(c) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "forbidden", "message": "issuer keys may only manage client keys"})
 			return
 		}
 		if c.Request.Method != http.MethodOptions {
@@ -391,6 +396,7 @@ type managementAuthConfig struct {
 	allowRemote bool
 	secretHash  string
 	serverID    string
+	issuers     []config.KeyIssuerKey
 }
 
 func (h *Handler) managementAuthSnapshot() managementAuthConfig {
@@ -406,16 +412,17 @@ func (h *Handler) managementAuthSnapshot() managementAuthConfig {
 		allowRemote: h.cfg.RemoteManagement.AllowRemote,
 		secretHash:  h.cfg.RemoteManagement.SecretKey,
 		serverID:    h.cfg.ServerID,
+		issuers:     append([]config.KeyIssuerKey(nil), h.cfg.KeyIssuerKeys...),
 	}
 }
 
 // AuthenticateManagementKey verifies the provided management key for the given client.
 // It mirrors the behaviour of Middleware() so non-HTTP callers can reuse the same logic.
 func (h *Handler) AuthenticateManagementKey(clientIP string, localClient bool, provided string) (bool, int, string) {
-	return h.authenticateManagementKey(h.managementAuthSnapshot(), clientIP, localClient, provided)
+	return h.authenticateManagementKey(h.managementAuthSnapshot(), clientIP, localClient, provided, nil)
 }
 
-func (h *Handler) authenticateManagementKey(cfg managementAuthConfig, clientIP string, localClient bool, provided string) (bool, int, string) {
+func (h *Handler) authenticateManagementKey(cfg managementAuthConfig, clientIP string, localClient bool, provided string, principal *managementPrincipal) (bool, int, string) {
 	const maxFailures = 5
 	const banDuration = 30 * time.Minute
 
@@ -470,7 +477,7 @@ func (h *Handler) authenticateManagementKey(cfg managementAuthConfig, clientIP s
 		h.attemptsMu.Unlock()
 	}
 
-	if secretHash == "" && envSecret == "" {
+	if secretHash == "" && envSecret == "" && len(cfg.issuers) == 0 {
 		return false, http.StatusForbidden, "remote management key not set"
 	}
 
@@ -494,6 +501,15 @@ func (h *Handler) authenticateManagementKey(cfg managementAuthConfig, clientIP s
 	}
 
 	if secretHash == "" || !h.authCache.verify(secretHash, provided) {
+		if principal != nil {
+			for _, issuer := range cfg.issuers {
+				if subtle.ConstantTimeCompare([]byte(provided), []byte(issuer.Key)) == 1 {
+					*principal = managementPrincipal{Kind: "issuer", Name: issuer.IssuerName()}
+					reset()
+					return true, 0, ""
+				}
+			}
+		}
 		fail()
 		return false, http.StatusUnauthorized, "invalid management key"
 	}

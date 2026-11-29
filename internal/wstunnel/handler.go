@@ -19,6 +19,14 @@ const (
 // ServeHTTP authenticates access.api-keys, validates device identity, upgrades
 // the HTTP connection to WebSocket, and registers the peer in its isolated realm.
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.serveHTTP(w, r, nil)
+}
+
+func (h *Hub) ServeAuthenticatedHTTP(w http.ResponseWriter, r *http.Request, apiKey string) {
+	h.serveHTTP(w, r, &apiKey)
+}
+
+func (h *Hub) serveHTTP(w http.ResponseWriter, r *http.Request, authenticatedKey *string) {
 	if h == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "tunnel hub unavailable")
 		return
@@ -38,7 +46,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		query = r.URL.Query()
 	}
 
-	apiKey, authStatus := h.authenticateRequest(r, query)
+	apiKey, authStatus := h.authenticateRequest(r, query, authenticatedKey)
 	if authStatus == http.StatusServiceUnavailable {
 		writeJSONError(w, http.StatusServiceUnavailable, "tunnel hub is closed")
 		return
@@ -106,7 +114,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.commitPeer(p, reservation)
 }
 
-func (h *Hub) authenticateRequest(r *http.Request, query url.Values) (string, int) {
+func (h *Hub) authenticateRequest(r *http.Request, query url.Values, authenticatedKey *string) (string, int) {
 	candidates := [5]string{
 		extractBearerToken(r.Header.Get("Authorization")),
 		strings.TrimSpace(r.Header.Get("X-Goog-Api-Key")),
@@ -126,7 +134,7 @@ func (h *Hub) authenticateRequest(r *http.Request, query url.Values) (string, in
 	}
 
 	for _, candidate := range candidates {
-		if candidate == "" {
+		if candidate == "" || (authenticatedKey != nil && candidate != *authenticatedKey) {
 			continue
 		}
 		if _, ok := h.allowedKeys[candidate]; ok {
