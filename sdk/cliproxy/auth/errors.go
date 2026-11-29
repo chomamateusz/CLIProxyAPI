@@ -625,6 +625,17 @@ func HasTrustedRetryDeadline(err error) bool {
 	return errors.As(err, &trusted) && trusted != nil && !trusted.deadline.IsZero()
 }
 
+func TrustedResponseRetryAfter(err error) (string, bool) {
+	if value := SafeResponseHeaders(err).Get("Retry-After"); value != "" {
+		return value, true
+	}
+	var poolCooldown *poolCooldownTerminalError
+	if errors.As(err, &poolCooldown) {
+		return "", isHomeRetryRoundExhausted(err)
+	}
+	return "", HasTrustedRetryDeadline(err)
+}
+
 // trustedRetryAfterFromError reads the locally trusted deadline annotation
 // only while it is still live. An expired annotation yields nil so callers
 // fall back to the underlying provider hint instead of a stale deadline.

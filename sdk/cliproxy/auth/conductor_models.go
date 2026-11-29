@@ -523,12 +523,22 @@ func (m *Manager) preparedExecutionModelsWithAliasForRequest(ctx context.Context
 }
 
 func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel string) ([]string, bool, OAuthModelAliasResult, *apiKeyModelRoutingSnapshot) {
+	candidates, upstreamModel, aliasResult, routing := m.unrotatedExecutionModelCandidatesWithAlias(auth, routeModel)
+	pooled := len(candidates) > 1
+	if pooled {
+		offset := m.nextModelPoolOffset(auth, openAICompatModelPoolKey(auth, upstreamModel), len(candidates))
+		candidates = rotateStrings(candidates, offset)
+	}
+	return candidates, pooled, aliasResult, routing
+}
+
+func (m *Manager) unrotatedExecutionModelCandidatesWithAlias(auth *Auth, routeModel string) ([]string, string, OAuthModelAliasResult, *apiKeyModelRoutingSnapshot) {
 	routing := m.loadAPIKeyModelRouting()
 	if result, published := m.publishedModelExecutionAliasResult(auth, routeModel); published {
 		if result.UpstreamModel == "" {
-			return nil, false, result, routing
+			return nil, "", result, routing
 		}
-		return []string{result.UpstreamModel}, false, result, routing
+		return []string{result.UpstreamModel}, "", result, routing
 	}
 	requestedModel := rewriteModelForAuth(routeModel, auth)
 	aliasResult := m.resolveExecutionAliasResultForRequestedWithRouting(routing, auth, requestedModel)
@@ -545,12 +555,7 @@ func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel strin
 	}
 	if len(candidates) == 0 {
 		if pool := resolveOpenAICompatUpstreamModelPool(routing.config, auth, upstreamModel); len(pool) > 0 {
-			if len(pool) == 1 {
-				candidates = pool
-			} else {
-				offset := m.nextModelPoolOffset(auth, openAICompatModelPoolKey(auth, upstreamModel), len(pool))
-				candidates = rotateStrings(pool, offset)
-			}
+			candidates = pool
 		} else {
 			resolved := m.applyAPIKeyModelAliasWithRouting(routing, auth, upstreamModel)
 			if strings.TrimSpace(resolved) == "" {
@@ -559,8 +564,7 @@ func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel strin
 			candidates = []string{resolved}
 		}
 	}
-	pooled := len(candidates) > 1
-	return candidates, pooled, aliasResult, routing
+	return candidates, upstreamModel, aliasResult, routing
 }
 
 func (m *Manager) resolveExecutionAliasResultForRequested(auth *Auth, requestedModel string) OAuthModelAliasResult {

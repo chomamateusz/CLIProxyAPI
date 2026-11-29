@@ -6,13 +6,34 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"golang.org/x/net/context"
 )
+
+func (h *BaseAPIHandler) executionErrorMessage(ctx context.Context, providers []string, req coreexecutor.Request, opts coreexecutor.Options, err error) *interfaces.ErrorMessage {
+	msg := executionErrorMessage(err)
+	if msg.StatusCode != http.StatusTooManyRequests {
+		return msg
+	}
+	synthesized := h.AuthManager.ClaudeRateLimitHeaders(ctx, providers, req.Model, opts, err, time.Now())
+	if len(synthesized) == 0 {
+		return msg
+	}
+	msg.Headers = stripOverlappingHeaders(msg.Headers, synthesized)
+	if msg.Headers == nil {
+		msg.Headers = make(http.Header)
+	}
+	for key, values := range synthesized {
+		msg.Headers[key] = values
+	}
+	return msg
+}
 
 func statusFromError(err error) int {
 	return clienterror.HTTPStatusFromError(err)
@@ -123,27 +144,7 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 		h.writeDirectErrorResponse(c, status, msg)
 		return
 	}
-	if msg != nil && msg.Error != nil {
-		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
-			c.Writer.Header().Add("Retry-After", value)
-		}
-	}
-	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
-		for key, values := range msg.Addon {
-			if len(values) == 0 || IsCPAReservedResponseHeader(key) {
-				continue
-			}
-			// A locally trusted cooldown deadline outranks the raw upstream
-			// Retry-After; keep the value written above.
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
-				continue
-			}
-			c.Writer.Header().Del(key)
-			for _, value := range values {
-				c.Writer.Header().Add(key, value)
-			}
-		}
-	}
+	h.WriteErrorResponseHeaders(c, msg)
 
 	errText := http.StatusText(status)
 	if msg != nil && msg.Error != nil {
@@ -190,20 +191,34 @@ func hasHeaderIgnoreCase(headers http.Header, target string) bool {
 	return false
 }
 
+func ResolveErrorRetryAfter(err error) ([]string, bool) {
+	if value, suppress := coreauth.TrustedResponseRetryAfter(err); suppress {
+		if value == "" {
+			return nil, true
+		}
+		return []string{value}, true
+	}
+	var refusal *coreauth.ProviderRefusalError
+	if errors.As(err, &refusal) {
+		values := FilterUpstreamHeaders(refusal.ResponseHeaders()).Values("Retry-After")
+		return values, len(values) > 0
+	}
+	return nil, false
+}
+
 func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, msg *interfaces.ErrorMessage) {
 	var refusal *coreauth.ProviderRefusalError
 	if !errors.As(msg.Error, &refusal) {
-		if msg != nil && msg.Error != nil && !hasHeaderIgnoreCase(msg.Headers, "Retry-After") {
-			for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
-				c.Writer.Header().Add("Retry-After", value)
-			}
+		retryAfter, suppressRawRetryAfter := coreauth.TrustedResponseRetryAfter(msg.Error)
+		if retryAfter != "" && !hasHeaderIgnoreCase(msg.Headers, "Retry-After") {
+			c.Writer.Header().Add("Retry-After", retryAfter)
 		}
 		if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
 			for key, values := range FilterUpstreamHeaders(msg.Addon) {
 				if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(msg.Headers, key) {
 					continue
 				}
-				if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
+				if suppressRawRetryAfter && strings.EqualFold(key, "Retry-After") {
 					continue
 				}
 				c.Writer.Header().Del(key)
@@ -224,7 +239,8 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 }
 
 func (h *BaseAPIHandler) WriteDirectResponseHeaders(c *gin.Context, msg *interfaces.ErrorMessage) {
-	for key, values := range FilterUpstreamHeaders(msg.Headers) {
+	headers := FilterUpstreamHeaders(msg.Headers)
+	for key, values := range headers {
 		if len(values) == 0 || IsCPAReservedResponseHeader(key) {
 			continue
 		}
@@ -237,14 +253,21 @@ func (h *BaseAPIHandler) WriteDirectResponseHeaders(c *gin.Context, msg *interfa
 	if !errors.As(msg.Error, &refusal) {
 		return
 	}
-	if coreauth.HasTrustedRetryDeadline(msg.Error) {
-		if retryAfter := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After"); retryAfter != "" {
-			c.Writer.Header().Set("Retry-After", retryAfter)
+	var suppressRawRetryAfter bool
+	if !hasHeaderIgnoreCase(headers, "Retry-After") {
+		var values []string
+		values, suppressRawRetryAfter = ResolveErrorRetryAfter(msg.Error)
+		if len(values) > 0 {
+			c.Writer.Header().Del("Retry-After")
+			for _, value := range values {
+				c.Writer.Header().Add("Retry-After", value)
+			}
 		}
 	}
 	if PassthroughHeadersEnabled(h.CurrentConfig()) {
 		for key, values := range FilterUpstreamHeaders(msg.Addon) {
-			if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(c.Writer.Header(), key) {
+			if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(c.Writer.Header(), key) ||
+				suppressRawRetryAfter && strings.EqualFold(key, "Retry-After") {
 				continue
 			}
 			for _, value := range values {
@@ -271,6 +294,40 @@ func (h *BaseAPIHandler) LoggingAPIResponseError(ctx context.Context, err *inter
 		} else {
 			// Create new response data entry
 			ginContext.Set("API_RESPONSE_ERROR", []*interfaces.ErrorMessage{err})
+		}
+	}
+}
+
+func (h *BaseAPIHandler) WriteErrorResponseHeaders(c *gin.Context, msg *interfaces.ErrorMessage) {
+	if msg == nil {
+		return
+	}
+	retryAfter, suppressRawRetryAfter := coreauth.TrustedResponseRetryAfter(msg.Error)
+	if retryAfter != "" {
+		c.Writer.Header().Add("Retry-After", retryAfter)
+	}
+	if msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
+		for key, values := range msg.Addon {
+			if len(values) == 0 || IsCPAReservedResponseHeader(key) {
+				continue
+			}
+			if suppressRawRetryAfter && strings.EqualFold(key, "Retry-After") {
+				continue
+			}
+			c.Writer.Header().Del(key)
+			for _, value := range values {
+				c.Writer.Header().Add(key, value)
+			}
+		}
+	}
+
+	for key, values := range FilterUpstreamHeaders(msg.Headers) {
+		if len(values) == 0 || IsCPAReservedResponseHeader(key) {
+			continue
+		}
+		c.Writer.Header().Del(key)
+		for _, value := range values {
+			c.Writer.Header().Add(key, value)
 		}
 	}
 }

@@ -240,7 +240,7 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 	manager.RegisterExecutor(executor)
 	const model = "issue-7417-cooldown-route-model"
 	const authID = "issue-7417-cooldown-route-auth"
-	next := time.Now().Add(7823 * time.Second)
+	next := time.Now().Truncate(time.Second).Add(7823 * time.Second)
 	auth := &coreauth.Auth{
 		ID:             authID,
 		Provider:       executor.Identifier(),
@@ -292,18 +292,20 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 					t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
 				}
 
-				if !passthrough {
-					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "" {
-						t.Fatalf("passthrough=false leaked Anthropic-Ratelimit-Unified-Status = %q", got)
-					}
-					return
-				}
-
 				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
 					t.Fatalf("Anthropic-Ratelimit-Unified-Status = %q, want rejected", got)
 				}
 				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Representative-Claim"); got != "five_hour" {
 					t.Fatalf("Anthropic-Ratelimit-Unified-Representative-Claim = %q, want five_hour", got)
+				}
+				if !passthrough {
+					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Overage-Status"); got != "" {
+						t.Fatalf("passthrough=false leaked Anthropic-Ratelimit-Unified-Overage-Status = %q", got)
+					}
+					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Reset"); got != strconv.FormatInt(next.Unix(), 10) {
+						t.Fatalf("Anthropic-Ratelimit-Unified-Reset = %q, want %d", got, next.Unix())
+					}
+					return
 				}
 				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Overage-Status"); got != "rejected" {
 					t.Fatalf("Anthropic-Ratelimit-Unified-Overage-Status = %q, want rejected", got)

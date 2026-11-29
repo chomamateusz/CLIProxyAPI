@@ -798,22 +798,8 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 	if errMsg != nil {
 		headersDoc := ojson.NewDoc([]byte(`{}`))
 		hasHeaders := false
-		trustedDeadline := coreauth.HasTrustedRetryDeadline(errMsg.Error)
-		for key, values := range coreauth.SafeResponseHeaders(errMsg.Error) {
+		for key, values := range mergedResponsesWebsocketErrorHeaders(errMsg) {
 			if len(values) == 0 || strings.TrimSpace(values[0]) == "" {
-				continue
-			}
-			headerPath := strings.ReplaceAll(strings.ReplaceAll(key, `\\`, `\\\\`), ".", `\\.`)
-			if errSet := headersDoc.Set(headerPath, values[0]); errSet != nil {
-				return nil, errSet
-			}
-			hasHeaders = true
-		}
-		for key, values := range errMsg.Addon {
-			if len(values) == 0 || strings.TrimSpace(values[0]) == "" {
-				continue
-			}
-			if trustedDeadline && http.CanonicalHeaderKey(key) == "Retry-After" {
 				continue
 			}
 			headerPath := strings.ReplaceAll(strings.ReplaceAll(key, `\\`, `\\\\`), ".", `\\.`)
@@ -868,4 +854,26 @@ func writeResponsesWebsocketError(writer *responsesWebsocketWriter, wsTimelineLo
 		return nil, errBuild
 	}
 	return payload, writeResponsesWebsocketPayload(writer, wsTimelineLog, payload, time.Now())
+}
+
+func mergedResponsesWebsocketErrorHeaders(errMsg *interfaces.ErrorMessage) http.Header {
+	merged := make(http.Header)
+	headers := handlers.FilterUpstreamHeaders(errMsg.Headers)
+	retryAfter, authoritativeRetry := handlers.ResolveErrorRetryAfter(errMsg.Error)
+	if len(retryAfter) > 0 {
+		merged["Retry-After"] = retryAfter
+	}
+	authoritativeRetry = authoritativeRetry || headers.Get("Retry-After") != ""
+	for key, values := range errMsg.Addon {
+		if authoritativeRetry && strings.EqualFold(key, "Retry-After") {
+			continue
+		}
+		merged[key] = values
+	}
+	for key, values := range headers {
+		if len(values) != 0 {
+			merged[key] = values
+		}
+	}
+	return merged
 }

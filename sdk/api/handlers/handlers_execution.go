@@ -149,7 +149,7 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	resp, err := h.AuthManager.Execute(ctx, providers, req, opts)
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
-		errMsg := executionErrorMessage(err)
+		errMsg := h.executionErrorMessage(ctx, providers, req, opts, err)
 		lifecycle.completeError(ctx, errMsg)
 		return nil, nil, errMsg
 	}
@@ -257,7 +257,7 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 	resp, err := h.AuthManager.ExecuteCount(ctx, providers, req, opts)
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
-		errMsg := executionErrorMessage(err)
+		errMsg := h.executionErrorMessage(ctx, providers, req, opts, err)
 		lifecycle.completeError(ctx, errMsg)
 		return nil, nil, errMsg
 	}
@@ -531,7 +531,15 @@ func executionErrorMessage(err error) *interfaces.ErrorMessage {
 			if headers == nil {
 				headers = make(http.Header)
 			}
+			var refusal *coreauth.ProviderRefusalError
+			var suppressRawRetryAfter bool
+			if errors.As(err, &refusal) {
+				_, suppressRawRetryAfter = coreauth.TrustedResponseRetryAfter(err)
+			}
 			for key, values := range carrier.ResponseHeaders() {
+				if suppressRawRetryAfter && strings.EqualFold(key, "Retry-After") {
+					continue
+				}
 				headers[key] = values
 			}
 		}

@@ -643,11 +643,11 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		return
 	}
 	var retryAfter string
-	if msg != nil && msg.Error != nil {
-		safeHeaders := coreauth.SafeResponseHeaders(msg.Error)
-		retryAfter = safeHeaders.Get("Retry-After")
-		for _, value := range safeHeaders.Values("Retry-After") {
-			c.Writer.Header().Add("Retry-After", value)
+	var suppressRawRetryAfter bool
+	if msg != nil {
+		retryAfter, suppressRawRetryAfter = coreauth.TrustedResponseRetryAfter(msg.Error)
+		if retryAfter != "" {
+			c.Writer.Header().Add("Retry-After", retryAfter)
 		}
 	}
 	if msg != nil && msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
@@ -655,14 +655,26 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
 				continue
 			}
-			// A locally trusted cooldown deadline outranks the raw upstream
-			// Retry-After; keep the value written above.
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
+			if suppressRawRetryAfter && strings.EqualFold(key, "Retry-After") {
 				continue
 			}
 			c.Writer.Header().Del(key)
 			for _, value := range values {
 				c.Writer.Header().Add(key, value)
+			}
+		}
+	}
+	if msg != nil {
+		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {
+			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
+				continue
+			}
+			c.Writer.Header().Del(key)
+			for _, value := range values {
+				c.Writer.Header().Add(key, value)
+			}
+			if http.CanonicalHeaderKey(key) == "Retry-After" {
+				retryAfter = c.Writer.Header().Get("Retry-After")
 			}
 		}
 	}

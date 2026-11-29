@@ -381,10 +381,33 @@ func modelExecutionStreamErrorFromMessage(errMsg *interfaces.ErrorMessage) *Mode
 	if errMsg.Error != nil {
 		message = errMsg.Error.Error()
 	}
+	headers := cloneHeader(errMsg.Addon)
+	if headers == nil && len(errMsg.Headers) > 0 {
+		headers = make(http.Header)
+	}
+	explicit := FilterUpstreamHeaders(errMsg.Headers)
+	for key, values := range explicit {
+		if len(values) == 0 {
+			continue
+		}
+		headers[key] = append([]string(nil), values...)
+	}
+	var refusal *coreauth.ProviderRefusalError
+	if !hasHeaderIgnoreCase(explicit, "Retry-After") && errors.As(errMsg.Error, &refusal) {
+		if values, resolved := ResolveErrorRetryAfter(errMsg.Error); resolved {
+			headers = stripOverlappingHeaders(headers, http.Header{"Retry-After": nil})
+			if len(values) > 0 {
+				if headers == nil {
+					headers = make(http.Header)
+				}
+				headers["Retry-After"] = values
+			}
+		}
+	}
 	return &ModelExecutionStreamError{
 		StatusCode: errMsg.StatusCode,
 		Message:    message,
-		Headers:    cloneHeader(errMsg.Addon),
+		Headers:    headers,
 	}
 }
 
