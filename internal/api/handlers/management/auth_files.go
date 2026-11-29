@@ -476,6 +476,7 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 			if requestRetry, okRetry := authFileRequestRetryFromJSON(data); okRetry {
 				fileData["request_retry"] = requestRetry
 			}
+			addAuthFileJSONFleetEndFields(fileData, data, observedAt)
 		}
 
 		files = append(files, fileData)
@@ -809,6 +810,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	if requestRetry, ok := auth.RequestRetryOverride(); ok {
 		entry["request_retry"] = requestRetry
 	}
+	addAuthFleetEndFields(entry, auth, time.Now())
 	if quota.v8 {
 		// OAuth login entry the credential was signed in through; multi-entry plugins store it
 		// next to the provider, and the deprecated v0 route keeps its frozen response shape.

@@ -444,6 +444,10 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 	if openEnded || !isSuspended {
 		suspendUntil = time.Time{}
 	}
+	if FleetCredentialEnded(auth, now) {
+		isSuspended = true
+		suspendReason = fleetCredentialEndedReason
+	}
 
 	return registry.ClientModelProjection{
 		ModelID:       targetModel,

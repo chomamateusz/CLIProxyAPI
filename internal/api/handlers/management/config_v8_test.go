@@ -1388,3 +1388,40 @@ codex:
 		t.Fatalf("expected one migration warning for round-tripped \"retired-option\", got %d: %v", len(warningsNullRT), warningsNullRT)
 	}
 }
+
+func TestConfigV8SaveKeepsFleetRoots(t *testing.T) {
+	raw := "config-version: 8\nserver: {server-id: " + previousServerID + "}\n" + `oauth-excluded-models-until:
+  claude:
+    claude-legacy: "2099-12-01T00:00:00Z"
+fleet-alerts:
+  webhook-url: https://alerts.example.invalid/credential-health
+`
+	h, router, path := newClientKeyPoliciesTestHandler(t, raw)
+	router.PUT("/v8/management/config/*path", h.ConfigV8)
+	router.GET("/v8/management/config.yaml", h.ConfigV8)
+	put := httptest.NewRecorder()
+	router.ServeHTTP(put, httptest.NewRequest(http.MethodPut, "/v8/management/config/routing/use-or-lose/drain-ending-credentials", strings.NewReader("false")))
+	if put.Code != http.StatusOK {
+		t.Fatalf("save status = %d: %s", put.Code, put.Body.String())
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := httptest.NewRecorder()
+	router.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml", nil))
+	if get.Code != http.StatusOK {
+		t.Fatalf("GET config.yaml status = %d: %s", get.Code, get.Body.String())
+	}
+	for name, data := range map[string][]byte{"disk": saved, "GET config.yaml": get.Body.Bytes()} {
+		var roots map[string]yaml.Node
+		if err := yaml.Unmarshal(data, &roots); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		for _, key := range []string{"oauth-excluded-models-until", "fleet-alerts"} {
+			if _, ok := roots[key]; !ok {
+				t.Errorf("%s missing active root %q", name, key)
+			}
+		}
+	}
+}

@@ -1614,6 +1614,22 @@ func isQuotaSuspension(reason string) bool {
 	return strings.EqualFold(reason, "quota") || strings.EqualFold(reason, "credential_quota")
 }
 
+// An ended credential counts as an absent client, not a failure: otherwise it hides a
+// model whose only live clients are in a quota cooldown.
+const SuspendReasonCredentialEnded = "credential_ended"
+
+func endedClientIDs(registration *ModelRegistration, includes func(clientID string) bool) map[string]bool {
+	ended := make(map[string]bool)
+	for clientID, reason := range registration.SuspendedClients {
+		if reason == SuspendReasonCredentialEnded && includes(clientID) {
+			ended[clientID] = true
+		}
+	}
+	return ended
+}
+
+func everyClient(string) bool { return true }
+
 func clientSuspensionActive(registration *ModelRegistration, clientID string, now time.Time) (string, time.Time, bool) {
 	if registration == nil || len(registration.SuspendedClients) == 0 {
 		return "", time.Time{}, false
@@ -1647,10 +1663,14 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 		return false, time.Time{}
 	}
 
-	availableClients := registration.Count
+	ended := endedClientIDs(registration, everyClient)
+	availableClients := registration.Count - len(ended)
 	expiredClients := 0
 	var expiresAt time.Time
 	for clientID, quotaTime := range registration.QuotaExceededClients {
+		if ended[clientID] {
+			continue
+		}
 		recoveryAt, ok := clientQuotaRecoveryAt(registration, clientID, quotaTime)
 		if !ok {
 			continue
@@ -1668,6 +1688,9 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 	quotaAndSuspended := 0
 	if registration.SuspendedClients != nil {
 		for clientID := range registration.SuspendedClients {
+			if ended[clientID] {
+				continue
+			}
 			reason, deadline, active := clientSuspensionActive(registration, clientID, now)
 			if !active {
 				continue
@@ -1845,6 +1868,10 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 		}
 		registration, ok := r.models[modelID]
 
+		ended := map[string]bool{}
+		if ok && registration != nil {
+			ended = endedClientIDs(registration, func(clientID string) bool { return r.clientProviders[clientID] == provider })
+		}
 		expiredClients := 0
 		cooldownSuspended := 0
 		otherSuspended := 0
@@ -1855,7 +1882,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 					if clientID == "" {
 						continue
 					}
-					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider {
+					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider || ended[clientID] {
 						continue
 					}
 					if recoveryAt, okRecovery := clientQuotaRecoveryAt(registration, clientID, quotaTime); okRecovery && now.Before(recoveryAt) {
@@ -1868,7 +1895,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 					if clientID == "" {
 						continue
 					}
-					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider {
+					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider || ended[clientID] {
 						continue
 					}
 					reason, _, active := clientSuspensionActive(registration, clientID, now)
@@ -1887,7 +1914,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 			}
 		}
 
-		availableClients := entry.count
+		availableClients := entry.count - len(ended)
 		effectiveClients := availableClients - expiredClients - cooldownSuspended - otherSuspended + quotaAndSuspended
 		if effectiveClients < 0 {
 			effectiveClients = 0
