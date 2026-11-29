@@ -596,10 +596,12 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.sampledQuota = QuotaState{}
 		auth.sampledFable = false
 		auth.subscription = nil
+		auth.resetGrants = nil
 	} else {
 		auth.sampledQuota = existing.sampledQuota.Clone()
 		auth.sampledFable = existing.sampledFable
 		auth.subscription = newerSubscriptionSample(existing.subscription, auth.subscription)
+		auth.resetGrants = newerResetGrantSample(existing.resetGrants, auth.resetGrants)
 	}
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
