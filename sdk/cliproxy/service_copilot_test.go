@@ -241,32 +241,35 @@ oauth:
 		}
 		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(response))}, nil
 	}))
-	request := func(id string) int {
+	request := func(id string) (int, string) {
 		id += "(high)"
 		payload := []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}]}`, id))
 		_, _, errMsg := base.ExecuteWithAuthManager(ctx, "openai", id, payload, "")
 		if errMsg != nil {
 			t.Logf("request for %s: %v", id, errMsg.Error)
-			return errMsg.StatusCode
+			return errMsg.StatusCode, ojson.GetBytesNoCopy(errMsg.Body, "error.code").String()
 		}
-		return http.StatusOK
+		return http.StatusOK, ""
 	}
 	for _, id := range publicIDs {
-		if status := request(id); status != http.StatusOK {
+		if status, _ := request(id); status != http.StatusOK {
 			t.Fatalf("request for %s returned %d", id, status)
 		}
 	}
-	for _, id := range []string{native, "copilot/copilot-routing-hidden", "routing-hidden"} {
-		if status := request(id); status != http.StatusBadRequest {
+	for _, id := range []string{native, "routing-hidden"} {
+		if status, _ := request(id); status != http.StatusBadRequest {
 			t.Fatalf("unregistered model %s returned %d", id, status)
 		}
 	}
+	if status, code := request("copilot/copilot-routing-hidden"); status != http.StatusForbidden || code != "model_excluded" {
+		t.Fatalf("excluded Copilot model returned status %d, code %q; want 403 model_excluded", status, code)
+	}
 	returnLimit = true
-	if status := request(routedAlias); status != http.StatusTooManyRequests {
+	if status, _ := request(routedAlias); status != http.StatusTooManyRequests {
 		t.Fatalf("request-scoped failure returned %d, want 429", status)
 	}
 	returnLimit = false
-	if status := request(routedAlias); status != http.StatusOK {
+	if status, _ := request(routedAlias); status != http.StatusOK {
 		t.Fatalf("request-scoped failure cooled down the model: next status = %d", status)
 	}
 	if calls != len(publicIDs)+2 {

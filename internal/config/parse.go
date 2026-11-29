@@ -172,6 +172,7 @@ func (cfg *Config) sanitizeStartupConfig() {
 	cfg.SanitizeDevin()
 	cfg.SanitizeOpenAICompatibility()
 	cfg.OAuthExcludedModels = NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
+	cfg.OAuthExcludedModelsUntil = NormalizeOAuthExcludedModelsUntil(cfg.OAuthExcludedModelsUntil)
 	cfg.SanitizeOAuthModelAlias()
 	cfg.SanitizeOAuthSettings()
 	cfg.SanitizeOAuthRequestScopedErrors()
