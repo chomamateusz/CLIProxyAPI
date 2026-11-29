@@ -1639,16 +1639,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	// Local bindings complete inside Pick; failed selections release speculative credit.
 	defer func() { reservation.finish(selected != nil && errPick == nil) }()
 	auths = filterCredentialCandidates(ctx, auths)
-	switch s.fallback.(type) {
-	case *NearestResetSelector, *MostUsedSelector:
-		available := make([]*Auth, 0, len(auths))
-		now := time.Now()
-		for _, candidate := range auths {
-			if sample, ok := quotaSampleFor(candidate, model, now); !ok || !sample.atLimit {
-				available = append(available, candidate)
-			}
-		}
-		auths = available
+	if isQuotaSelector(s.fallback) {
+		auths = preferQuotaCapacity(auths, model, time.Now())
 	}
 	entry := selectorLogEntry(ctx)
 	if opts.Metadata == nil {

@@ -1694,6 +1694,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 	}
+	m.observeProviderResult(ctx, result)
 	modelKey := canonicalModelKey(result.Model)
 
 	var authSnapshot *Auth

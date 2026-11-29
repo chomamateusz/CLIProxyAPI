@@ -623,17 +623,10 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		status = msg.StatusCode
 	}
 	if msg != nil && msg.DirectResponse {
-		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {
-			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
-				continue
-			}
-			c.Writer.Header().Del(key)
-			for _, value := range values {
-				c.Writer.Header().Add(key, value)
-			}
-		}
+		h.WriteDirectResponseHeaders(c, msg)
 		body := bytes.Clone(msg.Body)
-		if clienterror.IsClaudeThreadNotFound(status, errors.New(string(body))) {
+		var refusal *coreauth.ProviderRefusalError
+		if !errors.As(msg.Error, &refusal) && clienterror.IsClaudeThreadNotFound(status, errors.New(string(body))) {
 			if markedBody, errMarshal := json.Marshal(h.toClaudeError(&interfaces.ErrorMessage{
 				StatusCode: status,
 				Error:      errors.New(string(body)),

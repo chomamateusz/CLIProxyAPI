@@ -340,6 +340,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
+	ctx = withRefusalTracker(ctx)
 	req, opts = cliproxysession.Enrich(req, opts)
 	ctx = WithCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts) || IsCodexClientRequest(ctx, opts.Headers))
 	ctx = coreusage.CaptureIdentity(ctx)
@@ -356,10 +357,10 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	}
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, false)
-		if pinnedThread && errHome != nil && !isRequestStopError(errHome) {
+		if pinnedThread && errHome != nil && !isRequestStopError(errHome) && shouldRewriteClaudeThreadOwnerUnavailable(unwrapExecutionBoundaryError(errHome)) {
 			return resp, claudeThreadReplayError(unwrapExecutionBoundaryError(errHome))
 		}
-		return resp, unwrapExecutionBoundaryError(errHome)
+		return resp, providerRefusalPassThrough(ctx, unwrapExecutionBoundaryError(errHome))
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
@@ -500,9 +501,11 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 				return resp, nil
 			}
 		}
-		lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
-		if pinnedThread {
+		if pinnedThread && shouldRewriteClaudeThreadOwnerUnavailable(lastErr) {
 			lastErr = claudeThreadReplayError(lastErr)
+		} else {
+			lastErr = providerRefusalPassThrough(ctx, lastErr)
+			lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
 		}
 		if continuitySession.terminated {
 			continuitySession.terminalErr = lastErr
@@ -522,6 +525,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
+	ctx = withRefusalTracker(ctx)
 	req, opts = cliproxysession.Enrich(req, opts)
 	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	ctx = coreusage.CaptureIdentity(ctx)
@@ -534,7 +538,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	}
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
-		return resp, unwrapExecutionBoundaryError(errHome)
+		return resp, providerRefusalPassThrough(ctx, unwrapExecutionBoundaryError(errHome))
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
@@ -586,6 +590,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		}
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
+		lastErr = providerRefusalPassThrough(ctx, lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
 		lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
 		return cliproxyexecutor.Response{}, lastErr
@@ -604,6 +609,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		}
 	}()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
+	ctx = withRefusalTracker(ctx)
 	req, opts = cliproxysession.Enrich(req, opts)
 	ctx = WithCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts) || IsCodexClientRequest(ctx, opts.Headers))
 	ctx = coreusage.CaptureIdentity(ctx)
@@ -833,11 +839,13 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				return result, nil
 			}
 		}
-		if !m.HomeEnabled() {
-			lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
-		}
-		if pinnedThread {
+		if pinnedThread && shouldRewriteClaudeThreadOwnerUnavailable(lastErr) {
 			lastErr = claudeThreadReplayError(lastErr)
+		} else {
+			lastErr = providerRefusalPassThrough(ctx, lastErr)
+			if !m.HomeEnabled() {
+				lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
+			}
 		}
 		var bootstrapErr *streamBootstrapError
 		if errors.As(lastErr, &bootstrapErr) && bootstrapErr != nil {

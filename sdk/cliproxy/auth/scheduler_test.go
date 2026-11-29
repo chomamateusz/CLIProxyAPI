@@ -3593,8 +3593,8 @@ func TestManagerPluginSchedulerRejectAfterFailedAttempt_Issue7434(t *testing.T) 
 						if gotErr == nil {
 							t.Fatal("error = nil, want upstream 429 error")
 						}
-						authErr, okType := gotErr.(*Error)
-						if !okType || authErr == nil {
+						var authErr *Error
+						if !errors.As(gotErr, &authErr) || authErr == nil {
 							t.Fatalf("error concrete type = %T (%v), want unwrapped *auth.Error", gotErr, gotErr)
 						}
 						if authErr.Code != "rate_limited" || authErr.HTTPStatus != http.StatusTooManyRequests {

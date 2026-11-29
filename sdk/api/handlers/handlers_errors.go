@@ -191,25 +191,39 @@ func hasHeaderIgnoreCase(headers http.Header, target string) bool {
 }
 
 func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, msg *interfaces.ErrorMessage) {
-	if msg != nil && msg.Error != nil && !hasHeaderIgnoreCase(msg.Headers, "Retry-After") {
-		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
-			c.Writer.Header().Add("Retry-After", value)
-		}
-	}
-	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
-		for key, values := range FilterUpstreamHeaders(msg.Addon) {
-			if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(msg.Headers, key) {
-				continue
-			}
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
-				continue
-			}
-			c.Writer.Header().Del(key)
-			for _, value := range values {
-				c.Writer.Header().Add(key, value)
+	var refusal *coreauth.ProviderRefusalError
+	if !errors.As(msg.Error, &refusal) {
+		if msg != nil && msg.Error != nil && !hasHeaderIgnoreCase(msg.Headers, "Retry-After") {
+			for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
+				c.Writer.Header().Add("Retry-After", value)
 			}
 		}
+		if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
+			for key, values := range FilterUpstreamHeaders(msg.Addon) {
+				if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(msg.Headers, key) {
+					continue
+				}
+				if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
+					continue
+				}
+				c.Writer.Header().Del(key)
+				for _, value := range values {
+					c.Writer.Header().Add(key, value)
+				}
+			}
+		}
 	}
+	h.WriteDirectResponseHeaders(c, msg)
+	body := bytes.Clone(msg.Body)
+	appendAPIResponse(c, body)
+	if !c.Writer.Written() && c.Writer.Header().Get("Content-Type") == "" {
+		c.Writer.Header().Set("Content-Type", "application/json")
+	}
+	c.Status(status)
+	_, _ = c.Writer.Write(body)
+}
+
+func (h *BaseAPIHandler) WriteDirectResponseHeaders(c *gin.Context, msg *interfaces.ErrorMessage) {
 	for key, values := range FilterUpstreamHeaders(msg.Headers) {
 		if len(values) == 0 || IsCPAReservedResponseHeader(key) {
 			continue
@@ -219,13 +233,25 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 			c.Writer.Header().Add(key, value)
 		}
 	}
-	body := bytes.Clone(msg.Body)
-	appendAPIResponse(c, body)
-	if !c.Writer.Written() && c.Writer.Header().Get("Content-Type") == "" {
-		c.Writer.Header().Set("Content-Type", "application/json")
+	var refusal *coreauth.ProviderRefusalError
+	if !errors.As(msg.Error, &refusal) {
+		return
 	}
-	c.Status(status)
-	_, _ = c.Writer.Write(body)
+	if coreauth.HasTrustedRetryDeadline(msg.Error) {
+		if retryAfter := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After"); retryAfter != "" {
+			c.Writer.Header().Set("Retry-After", retryAfter)
+		}
+	}
+	if PassthroughHeadersEnabled(h.CurrentConfig()) {
+		for key, values := range FilterUpstreamHeaders(msg.Addon) {
+			if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(c.Writer.Header(), key) {
+				continue
+			}
+			for _, value := range values {
+				c.Writer.Header().Add(key, value)
+			}
+		}
+	}
 }
 
 func (h *BaseAPIHandler) LoggingAPIResponseError(ctx context.Context, err *interfaces.ErrorMessage) {

@@ -164,10 +164,8 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 			if gotType := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.type").String(); gotType != "rate_limit_error" {
 				t.Fatalf("error.type = %q, want rate_limit_error", gotType)
 			}
-			wantDelay := (time.Duration(seconds) * time.Second).String()
-			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (reset after " + wantDelay + ")"
-			if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
-				t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
+			if wantBody := makeErr("-b").Error(); rec.Body.String() != wantBody {
+				t.Fatalf("body = %q, want %q", rec.Body.String(), wantBody)
 			}
 		})
 	}
