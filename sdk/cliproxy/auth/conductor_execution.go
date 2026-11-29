@@ -360,7 +360,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if pinnedThread && errHome != nil && !isRequestStopError(errHome) && shouldRewriteClaudeThreadOwnerUnavailable(unwrapExecutionBoundaryError(errHome)) {
 			return resp, claudeThreadReplayError(unwrapExecutionBoundaryError(errHome))
 		}
-		return resp, providerRefusalPassThrough(ctx, unwrapExecutionBoundaryError(errHome))
+		return resp, m.providerRefusalPassThrough(ctx, normalized, authSelectionModelFromOptions(opts, req.Model), opts, unwrapExecutionBoundaryError(errHome))
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
@@ -504,7 +504,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if pinnedThread && shouldRewriteClaudeThreadOwnerUnavailable(lastErr) {
 			lastErr = claudeThreadReplayError(lastErr)
 		} else {
-			lastErr = providerRefusalPassThrough(ctx, lastErr)
+			lastErr = m.providerRefusalPassThrough(ctx, normalized, retryModel, opts, lastErr)
 			lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
 		}
 		if continuitySession.terminated {
@@ -538,7 +538,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	}
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
-		return resp, providerRefusalPassThrough(ctx, unwrapExecutionBoundaryError(errHome))
+		return resp, m.providerRefusalPassThrough(ctx, normalized, authSelectionModelFromOptions(opts, req.Model), opts, unwrapExecutionBoundaryError(errHome))
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
@@ -590,7 +590,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		}
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
-		lastErr = providerRefusalPassThrough(ctx, lastErr)
+		lastErr = m.providerRefusalPassThrough(ctx, normalized, retryModel, opts, lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
 		lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
 		return cliproxyexecutor.Response{}, lastErr
@@ -842,7 +842,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if pinnedThread && shouldRewriteClaudeThreadOwnerUnavailable(lastErr) {
 			lastErr = claudeThreadReplayError(lastErr)
 		} else {
-			lastErr = providerRefusalPassThrough(ctx, lastErr)
+			lastErr = m.providerRefusalPassThrough(ctx, normalized, retryModel, opts, lastErr)
 			if !m.HomeEnabled() {
 				lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
 			}
