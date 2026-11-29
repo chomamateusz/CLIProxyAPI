@@ -1176,7 +1176,7 @@ func (s *Server) handleHomeGeminiModel(c *gin.Context) {
 	action := strings.TrimPrefix(c.Param("action"), "/")
 	action = strings.TrimSpace(action)
 	for _, entry := range entries {
-		if homeGeminiModelMatches(entry, action) {
+		if homeGeminiModelMatches(entry, action) && handlers.GeminiCatalogModelAllowed(c, entry.id) {
 			c.JSON(http.StatusOK, formatHomeGeminiModel(entry))
 			return
 		}

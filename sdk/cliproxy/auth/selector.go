@@ -1638,6 +1638,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	var reservation *weightedReservation
 	// Local bindings complete inside Pick; failed selections release speculative credit.
 	defer func() { reservation.finish(selected != nil && errPick == nil) }()
+	auths = filterCredentialCandidates(ctx, auths)
 	entry := selectorLogEntry(ctx)
 	if opts.Metadata == nil {
 		opts.Metadata = make(map[string]any)

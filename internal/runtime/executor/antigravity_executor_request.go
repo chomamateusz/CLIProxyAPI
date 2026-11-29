@@ -19,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -32,7 +33,7 @@ type antigravityPreparedRequest struct {
 	originalPayload    []byte
 	originalTranslated []byte
 	translated         []byte
-	cooldownRejected   bool
+	routingRejected    bool
 }
 
 func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, stream, countTokens bool) (antigravityPreparedRequest, error) {
@@ -43,8 +44,9 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 	from, to := opts.SourceFormat, sdktranslator.FormatAntigravity
 	prepared := antigravityPreparedRequest{auth: auth}
 	useCredits := !countTokens && antigravityShouldBypassShortCooldown(ctx, e.cfg)
+	policy := access.KeyPolicyFromContext(ctx)
 	rejectCooldown := func(model string, err error) error {
-		prepared.cooldownRejected = true
+		prepared.routingRejected = true
 		if model != baseModel {
 			return cliproxyauth.RejectAntigravityTarget(err)
 		}
@@ -53,13 +55,17 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 	translate := func(credential *cliproxyauth.Auth) error {
 		translateCtx := cache.WithSignatureCacheScope(ctx, antigravitySignatureCacheScope(credential))
 		model := helps.SelectAntigravityRequestModel(translateCtx, e.cfg, credential, req.Model, baseModel, from.String(), source, countTokens)
+		if policy != nil && !policy.AllowsModelRoute(helps.PayloadRequestedModel(opts, req.Model), model.ID) {
+			prepared.routingRejected = true
+			return cliproxyauth.RejectAntigravityTarget(statusErr{code: http.StatusForbidden, msg: "selected model is not allowed for this API key"})
+		}
 		if model.ID != baseModel {
 			if errCooldown := cliproxyauth.CheckAntigravityTargetModel(ctx, credential, model.ID, time.Now(), useCredits); errCooldown != nil {
 				return rejectCooldown(model.ID, errCooldown)
 			}
 		} else if useCredits {
 			if errCooldown := cliproxyauth.CheckAntigravityDirectCreditsModel(ctx, credential, model.ID, time.Now()); errCooldown != nil {
-				prepared.cooldownRejected = true
+				prepared.routingRejected = true
 				return cliproxyauth.RejectAntigravityTarget(errCooldown)
 			}
 		}
@@ -106,7 +112,7 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 			}
 		} else if useCredits {
 			if errCooldown := cliproxyauth.CheckAntigravityDirectCreditsModel(ctx, updatedAuth, prepared.model.ID, time.Now()); errCooldown != nil {
-				prepared.cooldownRejected = true
+				prepared.routingRejected = true
 				return prepared, cliproxyauth.RejectAntigravityTarget(errCooldown)
 			}
 		}

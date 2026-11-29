@@ -2,6 +2,7 @@ package musecode
 
 import (
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 )
 
 // HomeModelsLoader loads scoped models when Home mode is active.
@@ -208,6 +210,10 @@ func (h *Handler) HandleModels(c *gin.Context) {
 		}
 	} else {
 		inputs = ModelInputsFromGlobalRegistry(registry.GetGlobalRegistry())
+	}
+
+	if policy := access.KeyPolicyFromContext(c.Request.Context()); policy != nil {
+		inputs = slices.DeleteFunc(slices.Clone(inputs), func(in ModelInput) bool { return !policy.AllowsModel(in.ID) })
 	}
 
 	payload := BuildModelsResponse(inputs)

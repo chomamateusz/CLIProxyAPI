@@ -58,6 +58,15 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	if !h.isHomeLocalExecutorModel(modelName) {
 		routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, false, execOptions)
 	}
+	ctx = withClientRequestedModelIfUnset(ctx, modelName)
+	policyModel := modelName
+	if routeDecision.Model != "" {
+		policyModel = routeDecision.Model
+	}
+	ctx, policyErr := applyKeyPolicy(ctx, policyModel)
+	if policyErr != nil {
+		return nil, nil, policyErr
+	}
 	responseProtocol := modelExecutionResponseProtocol(entryProtocol, exitProtocol)
 	if errMsg := validateNativeInteractionsExecution(entryProtocol, execOptions, routeDecision); errMsg != nil {
 		return nil, nil, errMsg
@@ -68,6 +77,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions)
 	if errMsg != nil {
 		return nil, nil, errMsg
+	}
+	if policyErr = checkKeyPolicyRoute(ctx, originalRequestedModel, normalizedModel); policyErr != nil {
+		return nil, nil, policyErr
 	}
 	providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
 	reqMeta := requestExecutionMetadata(ctx)
@@ -115,6 +127,10 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		lifecycle.completeError(ctx, interceptErr)
 		return nil, nil, interceptErr
 	}
+	if policyErr = checkKeyPolicyRoute(ctx, originalRequestedModel, req.Model); policyErr != nil {
+		lifecycle.completeError(ctx, policyErr)
+		return nil, nil, policyErr
+	}
 	grant, errGrant := h.authorizeHomeLocalExecution(ctx, modelName, opts, execOptions.SkipRouterPluginID)
 	if errGrant != nil {
 		lifecycle.completeError(ctx, errGrant)
@@ -159,12 +175,24 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 	if !h.isHomeLocalExecutorModel(modelName) {
 		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, false, execOptions)
 	}
+	ctx = withClientRequestedModelIfUnset(ctx, modelName)
+	policyModel := modelName
+	if routeDecision.Model != "" {
+		policyModel = routeDecision.Model
+	}
+	ctx, policyErr := applyKeyPolicy(ctx, policyModel)
+	if policyErr != nil {
+		return nil, nil, policyErr
+	}
 	if routeDecision.ExecutorPluginID != "" {
 		return h.countWithPluginExecutor(ctx, handlerType, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, false, routeDecision, execOptions)
 	if errMsg != nil {
 		return nil, nil, errMsg
+	}
+	if policyErr = checkKeyPolicyRoute(ctx, originalRequestedModel, normalizedModel); policyErr != nil {
+		return nil, nil, policyErr
 	}
 	providers = adjustExecutionProvidersForEntryProtocol(handlerType, providers)
 	reqMeta := requestExecutionMetadata(ctx)
@@ -211,6 +239,10 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 		lifecycle.completeError(ctx, interceptErr)
 		return nil, nil, interceptErr
 	}
+	if policyErr = checkKeyPolicyRoute(ctx, originalRequestedModel, req.Model); policyErr != nil {
+		lifecycle.completeError(ctx, policyErr)
+		return nil, nil, policyErr
+	}
 	grant, errGrant := h.authorizeHomeLocalExecution(ctx, modelName, opts, execOptions.SkipRouterPluginID)
 	if errGrant != nil {
 		lifecycle.completeError(ctx, errGrant)
@@ -221,7 +253,7 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 		execOptions.homeLocalExecutor = grant
 		return h.countWithPluginExecutor(ctx, handlerType, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
-	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
+	ctx = coreauth.WithFreshRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
 	resp, err := h.AuthManager.ExecuteCount(ctx, providers, req, opts)
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)

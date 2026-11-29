@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -386,15 +387,20 @@ func truncateWebsocketCloseReason(reason string, maxBytes int) string {
 }
 
 func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Context, baseReq *http.Request, payload []byte, requestModelName string, updateRequestContext bool) (string, *interfaces.ErrorMessage) {
+	principal, _, errAuth := h.authenticateResponsesWebsocketTurnPolicy(c, baseReq, payload, requestModelName, updateRequestContext)
+	return principal, errAuth
+}
+
+func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurnPolicy(c *gin.Context, baseReq *http.Request, payload []byte, requestModelName string, updateRequestContext bool) (string, *access.KeyPolicy, *interfaces.ErrorMessage) {
 	if h == nil || h.AccessManager == nil {
-		return "", nil
+		return "", nil, nil
 	}
 	sourceReq := baseReq
 	if sourceReq == nil && c != nil {
 		sourceReq = c.Request
 	}
 	if sourceReq == nil {
-		return "", nil
+		return "", nil, nil
 	}
 	authBody := payload
 	if requestModelName != "" && json.Valid(payload) && strings.TrimSpace(ojson.GetBytesNoCopy(payload, "model").String()) == "" {
@@ -423,17 +429,21 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 		if msg == "" {
 			msg = authErr.Error()
 		}
-		return "", &interfaces.ErrorMessage{
+		return "", nil, &interfaces.ErrorMessage{
 			StatusCode: authErr.HTTPStatusCode(),
 			Error:      errors.New(msg),
 		}
 	}
 	if result == nil {
-		return "", nil
+		return "", nil, nil
+	}
+	if result.Policy != nil && !result.Policy.AllowsModel(strings.TrimSpace(ojson.GetBytesNoCopy(authBody, "model").String())) {
+		return "", nil, &interfaces.ErrorMessage{StatusCode: http.StatusForbidden, Error: errors.New("model is not allowed for this API key")}
 	}
 	if c != nil && updateRequestContext {
 		c.Set("userApiKey", result.Principal)
 		c.Set("accessProvider", result.Provider)
+		c.Set(access.KeyPolicyGinKey, result.Policy)
 		if len(result.Metadata) > 0 {
 			c.Set("accessMetadata", result.Metadata)
 		} else {
@@ -441,12 +451,13 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 		}
 		if c.Request != nil {
 			reqCtx := usage.WithAPIKey(c.Request.Context(), result.Principal)
+			reqCtx = access.WithKeyPolicy(reqCtx, result.Policy)
 			reqCtx = usage.WithAccessProvider(reqCtx, result.Provider)
 			reqCtx = usage.WithIsNativeKey(reqCtx, usage.IsNativeAccessProvider(result.Provider))
 			c.Request = c.Request.WithContext(reqCtx)
 		}
 	}
-	return result.Principal, nil
+	return result.Principal, result.Policy, nil
 }
 
 // ResponsesWebsocket handles websocket requests for /v1/responses.
@@ -468,6 +479,12 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	defer cancelSocket(nil)
 	c.Request = c.Request.WithContext(socketCtx)
 	upgradeRequest := c.Request.Clone(socketCtx)
+	var turnKeyPolicy atomic.Pointer[access.KeyPolicy]
+	if policy, _ := c.Get(access.KeyPolicyGinKey); policy != nil {
+		if keyPolicy, ok := policy.(*access.KeyPolicy); ok {
+			turnKeyPolicy.Store(keyPolicy)
+		}
+	}
 	// Start Ping at upgrade, before opening an upstream stream can block.
 	var keepAliveMu sync.Mutex
 	var keepAliveIntervals chan time.Duration
@@ -728,7 +745,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if requestModelName == "" {
 			requestModelName = strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(lastRequest, "model").String()))
 		}
-		if _, errAuth := h.authenticateResponsesWebsocketTurn(c, upgradeRequest, payload, requestModelName, true); errAuth != nil {
+		principal, policy, errAuth := h.authenticateResponsesWebsocketTurnPolicy(c, upgradeRequest, payload, requestModelName, true)
+		if errAuth != nil {
 			h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errAuth)
 			markAPIResponseTimestamp(c)
 			errorPayload, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, errAuth)
@@ -749,6 +767,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				return
 			}
 			continue
+		}
+		if principal != "" || policy != nil {
+			turnKeyPolicy.Store(policy)
 		}
 		if msgEpoch < inputEpoch.Load() {
 			if errWrite := writeResponsesWebsocketPreviousResponseNotFound(writer, wsTimelineLog, payload); errWrite != nil {
@@ -1040,11 +1061,15 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				cliCtx = cliproxyexecutor.WithWebsocketInput(cliCtx, duplexInput)
 				cliCtx = cliproxyexecutor.WithWebsocketAuthCheck(cliCtx, func(authID string) bool {
 					current, ok := sessionAuthByID(authID)
-					return ok && current != nil && !current.Disabled && current.Status != coreauth.StatusDisabled
+					if !ok || current == nil || current.Disabled || current.Status == coreauth.StatusDisabled {
+						return false
+					}
+					keyPolicy := turnKeyPolicy.Load()
+					return keyPolicy == nil || keyPolicy.AllowsCredential(current.FileName, current.ID, current.Label) && keyPolicy.AllowsModelRoute(modelName, h.AuthManager.ResolveExecutionModel(current, modelName))
 				})
 				boundPrincipal := usage.APIKeyFromContext(cliCtx)
 				cliCtx = cliproxyexecutor.WithWebsocketTurnAuthorizer(cliCtx, func(turnPayload []byte) ([]byte, error) {
-					principal, errAuth := h.authenticateResponsesWebsocketTurn(c, upgradeRequest, turnPayload, modelName, false)
+					principal, policy, errAuth := h.authenticateResponsesWebsocketTurnPolicy(nil, upgradeRequest, turnPayload, modelName, false)
 					if errAuth == nil && principal != "" && principal != boundPrincipal {
 						errAuth = &interfaces.ErrorMessage{
 							StatusCode: http.StatusUnauthorized,
@@ -1052,6 +1077,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						}
 					}
 					if errAuth == nil {
+						if principal != "" || policy != nil {
+							turnKeyPolicy.Store(policy)
+						}
 						return nil, nil
 					}
 					return buildResponsesWebsocketErrorPayload(errAuth)

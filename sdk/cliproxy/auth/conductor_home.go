@@ -1082,6 +1082,11 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		return nil, errRetained
 	}
 	if retainedOK {
+		if filter := credentialFilterForRequest(ctx); filter != nil && !filter(retained.CloneAuthForRoute(requestedModel)) {
+			rejected := retained.CloneAuth()
+			retained.End("policy_rejected")
+			return m.retryHomeAfterPolicyReject(ctx, model, opts, rejected)
+		}
 		return retained, nil
 	}
 	if errLoss := cliproxyexecutor.WebsocketInputLossError(ctx); errLoss != nil {
@@ -1278,6 +1283,10 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			return nil, &Error{Code: "invalid_auth", Message: "home returned invalid auth payload", HTTPStatus: http.StatusBadGateway}
 		}
 	}
+	if filter := credentialFilterForRequest(ctx); filter != nil && !filter(&auth) {
+		endScope()
+		return m.retryHomeAfterPolicyReject(ctx, model, opts, &auth)
+	}
 	observedModel := canonicalHomeDispatchModel(dispatch.Model, requestedModel)
 	if envelope.Present {
 		observedConcurrencyModel, validModel := validCanonicalHomeConcurrencyModelKey(observedModel)
@@ -1415,6 +1424,25 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 	return selection, nil
 }
 
+func (m *Manager) retryHomeAfterPolicyReject(ctx context.Context, model string, opts cliproxyexecutor.Options, rejected *Auth) (*HomeDispatchSelection, error) {
+	if rejected == nil || rejected.ID == "" || pinnedAuthIDFromMetadata(opts.Metadata) != "" {
+		return nil, &Error{Code: "auth_not_found", Message: "no eligible auth available", HTTPStatus: http.StatusServiceUnavailable}
+	}
+	excluded := homeExcludedAuthIDsFromMetadata(opts.Metadata)
+	for _, id := range excluded {
+		if id == rejected.ID {
+			return nil, &Error{Code: "auth_not_found", Message: "no eligible auth available", HTTPStatus: http.StatusServiceUnavailable}
+		}
+	}
+	metadata := make(map[string]any, len(opts.Metadata)+1)
+	for key, value := range opts.Metadata {
+		metadata[key] = value
+	}
+	metadata[ExcludedAuthIDsMetadataKey] = append(excluded, rejected.ID)
+	opts.Metadata = metadata
+	return m.pickHomeDispatchSelection(ctx, model, opts)
+}
+
 func homeRetryRoundFromMetadata(metadata map[string]any) int {
 	if metadata == nil {
 		return 0
@@ -1483,6 +1511,9 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	for _, auth := range m.auths {
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
 			hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) {
+			continue
+		}
+		if filter := credentialFilterForRequest(ctx); filter != nil && !filter(auth) {
 			continue
 		}
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
@@ -2025,6 +2056,7 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 			break
 		}
 		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(c.auth, routeModel)
+		models = filterPolicyExecutionModels(ctx, requestedModelAliasFromOptions(opts, routeModel), models)
 		if len(models) == 0 {
 			continue
 		}
@@ -2187,6 +2219,7 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 			break
 		}
 		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(c.auth, routeModel)
+		models = filterPolicyExecutionModels(ctx, requestedModelAliasFromOptions(opts, routeModel), models)
 		if len(models) == 0 {
 			continue
 		}

@@ -79,6 +79,10 @@ func renderConfigSave(data []byte, persistCfg *Config, migrating bool) ([]byte, 
 		return nil, nil, nil, fmt.Errorf("expected generated root mapping node")
 	}
 
+	if err := restoreAPIKeyPolicies(generated.Content[0], persistCfg); err != nil {
+		return nil, nil, nil, err
+	}
+
 	// Keep obsolete roots until v8 migration can preserve them as comments.
 	if !migrating {
 		removeLegacyAuthBlock(original.Content[0])

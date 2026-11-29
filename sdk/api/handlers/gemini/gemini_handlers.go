@@ -109,7 +109,7 @@ func (h *GeminiAPIHandler) GeminiGetHandler(c *gin.Context) {
 	for _, model := range availableModels {
 		name, _ := model["name"].(string)
 		// Match name with or without 'models/' prefix
-		if name == action || name == "models/"+action {
+		if (name == action || name == "models/"+action) && handlers.GeminiCatalogModelAllowed(c, name) {
 			targetModel = model
 			break
 		}

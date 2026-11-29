@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -678,5 +679,31 @@ func TestBuildModelsResponseInfersCopilotAndDevinOwnership(t *testing.T) {
 		if got := entries[tc.id].Get("owned_by").String(); got != tc.wantOwnedBy {
 			t.Fatalf("%s owned_by = %q, want %q", tc.id, got, tc.wantOwnedBy)
 		}
+	}
+}
+
+func TestMuseCodeModelsFollowKeyPolicy(t *testing.T) {
+	h := NewHandler(nil, &config.Config{Home: config.HomeConfig{Enabled: true}})
+	models := []ModelInput{{ID: "claude-sonnet-fixture"}, {ID: "claude-fable-fixture"}}
+	h.SetModelListHooks(func(*gin.Context) ([]ModelInput, bool) { return models, true }, nil)
+	router := newTestRouter(h)
+	request := func(policy *access.KeyPolicy) map[string]ojson.Result {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/muse-code/models", nil)
+		req = req.WithContext(access.WithKeyPolicy(req.Context(), policy))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("model catalog status = %d, want 200", rec.Code)
+		}
+		_, entries := parseModelsByID(t, rec.Body.Bytes())
+		return entries
+	}
+	entries := request(&access.KeyPolicy{ExcludedModels: []string{"claude-fable-*"}})
+	if len(entries) != 1 || !entries["claude-sonnet-fixture"].Exists() {
+		t.Fatal("restricted catalog did not contain exactly the allowed model")
+	}
+	if entries := request(nil); len(entries) != 2 || !entries["claude-fable-fixture"].Exists() {
+		t.Fatal("restricted request changed the shared catalog")
 	}
 }
