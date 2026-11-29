@@ -216,6 +216,7 @@ type Manager struct {
 	selector                  Selector
 	hook                      *hookChain
 	resultPolicy              atomic.Pointer[resultPolicyHolder]
+	credentialHealthHook      atomic.Pointer[credentialHealthHookHolder]
 	mu                        sync.RWMutex
 	selectorMu                sync.Mutex
 	configCooldownMu          sync.Mutex
