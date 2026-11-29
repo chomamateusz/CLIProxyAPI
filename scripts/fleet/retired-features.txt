@@ -1,0 +1,2 @@
+🚀 Add fleet deployment, rollback and gate tooling	renamed to: 🚀 Add fleet deployment, rollback, gate and series tooling
+📝 Document the restricted same-host deploy gate	renamed to: 🚀 Add fleet deployment, rollback, gate and series tooling

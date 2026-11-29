@@ -171,6 +171,166 @@ CLIProxyAPI Guides: [https://help.router-for.me/](https://help.router-for.me/)
 
 see [MANAGEMENT_API.md](https://help.router-for.me/management/api)
 
+## Fleet fork
+
+This fork (branch `fleet`, rebased on upstream `main`) adds per-client-key policies, a management endpoint for temporary credential blocks, quota-aware routing strategies and scoped key-issuer credentials. Upstream behaviour is unchanged when none of the new configuration is present.
+
+### Per-client-key policy
+
+`access.api-keys` entries may be plain strings (unchanged) or objects. Patterns use `*` and are case-insensitive. Credential patterns match the auth file name in the auth dir, with or without `.json`, or the credential ID.
+
+```yaml
+access:
+  api-keys:
+    - key: "<macbook-key>"
+      name: macbook
+    - key: "<m1-key>"
+      name: m1
+      excluded-models: ["claude-fable-*"]
+```
+
+A request for a model outside the policy answers `403`:
+
+```json
+{"error":{"message":"model claude-fable-5-1 is not allowed for this API key","type":"permission_error","code":"model_not_allowed"}}
+```
+
+`/v1/models`, the Anthropic model listing and `/v1beta/models` only list models the key may use, and credential selection only considers credentials the key may use.
+
+### Temporary credential block
+
+Block one Claude credential for the `m1` key by editing `config.yaml` (the file watcher applies it without a restart):
+
+```yaml
+access:
+  api-keys:
+    - key: "<m1-key>"
+      name: m1
+      excluded-models: ["claude-fable-*"]
+      excluded-credentials: ["claude-work.json"]
+```
+
+Or through the management API (same `X-Management-Key` / Bearer auth as the other management endpoints; responses never contain key material):
+
+```sh
+# read
+curl -H "X-Management-Key: $MGMT" http://host:8317/v8/management/client-key-policies/m1
+# block
+curl -X PATCH -H "X-Management-Key: $MGMT" -H 'Content-Type: application/json' \
+  -d '{"add":{"excluded-credentials":["claude-work.json"]}}' \
+  http://host:8317/v8/management/client-key-policies/m1
+# unblock
+curl -X PATCH -H "X-Management-Key: $MGMT" -H 'Content-Type: application/json' \
+  -d '{"remove":{"excluded-credentials":["claude-work.json"]}}' \
+  http://host:8317/v8/management/client-key-policies/m1
+```
+
+`GET /v8/management/client-key-policies` lists every entry (by `name` or zero-based `index`), `PUT` replaces the four lists.
+
+### Routing strategies
+
+```yaml
+routing:
+  strategy: nearest-reset   # or most-used
+```
+
+- `nearest-reset`: within a provider, among credentials eligible for the request, pick the one whose rate-limit window resets soonest; credentials in cooldown or at their limit are skipped; ties go to the higher utilisation; credentials without a quota sample come after sampled ones.
+- `most-used`: highest utilisation first, ties go to the soonest reset; same skipping rules.
+
+Both read the rate-limit headers the proxy already records per credential (`x-codex-primary-*` for Codex, `anthropic-ratelimit-unified-5h-*` for Claude). Providers without such headers fall back to fill-first order.
+
+### Key-issuer credentials
+
+`access.key-issuer-keys` entries (same shape as `api-keys`) may only list, create and revoke client keys; every other management endpoint answers `403`.
+
+Issuer keys are read at startup only: the config watcher does not reload `access.key-issuer-keys`, so adding, rotating or removing one needs a service restart (`systemctl --user restart cliproxyapi`). Client keys created through the issuer take effect without a restart.
+
+```yaml
+access:
+  key-issuer-keys:
+    - key: "<issuer-key>"
+      name: orchestrator
+```
+
+```sh
+# create (the client key is returned once)
+curl -X POST -H "X-Management-Key: $ISSUER" -H 'Content-Type: application/json' \
+  -d '{"name":"worker-01","models":["gpt-*"],"ttl":"720h"}' \
+  http://host:8317/v8/management/issued-keys
+# list (no key material)
+curl -H "X-Management-Key: $ISSUER" http://host:8317/v8/management/issued-keys
+# revoke
+curl -X DELETE -H "X-Management-Key: $ISSUER" http://host:8317/v8/management/issued-keys/worker-01
+```
+
+Issued keys are stored in `access.api-keys` with `issued-by`, `created-at` and optional `expires-at`; expired keys stop authenticating.
+
+### Build
+
+Run `scripts/fleet/build.sh <dist root>` from a clean fleet checkout. The default output root is `dist`. The script verifies the upstream base, builds the Linux amd64 binary at `<dist root>/fleet-<8hex>/cli-proxy-api`, and prints its path and SHA-256 only after confirming that its embedded revision is `HEAD` and `vcs.modified=false`. `--print` shows the build command without running Go.
+
+### Deploy
+
+Push the candidate commit to `carry/v<tag>` (for example, `carry/v8.1.8`), deploy that commit, then update `fleet`. The candidate must be reachable from `origin/fleet`, `origin/fleet-on-v*` or `origin/carry/v*` after the guard fetches; there is no override for an unkept candidate.
+
+`scripts/fleet/deploy.sh <host> <linux-binary> [client-key]` copies the binary into `~/cliproxyapi/<version>/`, switches the `~/cliproxyapi/cli-proxy-api` symlink, restarts the `cliproxyapi` user unit and checks `/v1/models` with and without a key. `scripts/fleet/rollback.sh <host> [version]` switches back (default `8.0.39`).
+
+Both deploy clients require Go and Git, exactly one `vcs.revision` in the new binary, and no `vcs.modified=true`. Put the binary in `fleet-<8hex>`, where `<8hex>` is the first eight lowercase hex digits of its revision. Both inspect, hash and upload the same artifact snapshot from a private directory, then remove it on exit. The receiving side checks the upload against that SHA-256 digest before switching; direct deploys use a different remote staging path for each invocation. `deploy.sh` reads the running revision over SSH from the active binary or, if unavailable, its `COMMIT` file; it refuses if they disagree. It does not make a pre-deploy proxy request. `gate-deploy.sh` reads `commit=` from the gate's status. A deploy writes the new SHA to the version's `COMMIT` file.
+
+The **series guard** runs before upload, from the script's checkout (or `CLIPROXY_REPO` if the script is copied outside a repository). It checks the `upstream` URL, fetches upstream `main` and release tags without replacing moved tags, and refreshes `origin/fleet`, `origin/fleet-on-v*` and `origin/carry/v*`. `scripts/fleet/verify-series.sh` requires a clean worktree and a linear series on an upstream `vX.Y.Z` release tag with unique, exact GitMoji feature subjects and any fixups targeting earlier features. It checks the series shape before confirming the base tag's commit against the live `upstream` URL. The canonical URL is `https://github.com/router-for-me/CLIProxyAPI.git`; the verifier and guard warn on stderr when `FLEET_UPSTREAM_URL` selects a different URL for a fixture. `--print` lists the base, features and fixups; `--commit-only` skips only the worktree check.
+
+| Refusal | Cause | `DEPLOY_ALLOW_DROPPING_RUNNING` for one invocation |
+| --- | --- | --- |
+| Upstream, fetch or new series | Wrong or unreachable upstream, failed fetch, unpublished or moved base tag, invalid new series or dirty checkout | No |
+| R1: unidentified running build | No running SHA available | `unidentified` |
+| R2: unknown running commit | Running SHA is still unknown after a direct fetch from `origin` | Full running SHA |
+| R3: unkept running commit | No `origin/fleet`, `origin/fleet-on-v*` or `origin/carry/v*` ref contains it; the guard still checks a readable running series after an override | Full running SHA |
+| R4: invalid running series | The running SHA does not verify as a fleet series, e.g. it contains a merge above its base | Full running SHA; not for malformed verifier output or upstream failures |
+| R5: invalid retirements | Non-text manifest, malformed retirement line or rename target absent from the candidate features | No |
+| R6: dropped features | The candidate omits a running feature that is not retired; the guard lists up to 20 | Full running SHA; the warning still lists drops |
+| R7: older base | The candidate's release tag is older than the running release tag; use `--rollback` | No; a matching override logs the downgrade but still refuses it |
+
+The guard compares feature subjects, not fleet commit ancestry. To retire or rename a feature, record its exact old subject in `scripts/fleet/retired-features.txt`, then a tab and a non-empty reason. For a rename, use `renamed to: <exact new subject>`. The guard reads the file from the candidate commit. Fixups count toward their target feature.
+
+For a deliberately accepted running-build refusal, set `DEPLOY_ALLOW_DROPPING_RUNNING` to the full running SHA (or `unidentified` for R1) for **one invocation**. The refusal prints the exact assignment to use. With a matching override, eligible refusals become warnings and checks continue; if the running series is unreadable, there is no running base or feature list to compare. A mismatched value is refused, including after the running commit changes. Rollback does not use this guard. The guard protects against client and automation mistakes; it is not a server-side access boundary.
+
+### Deploy gate (same-host deploys without a shell)
+
+`scripts/fleet/deploy-gate.sh` is an SSH forced command for the proxy account. It lets one key choose which proxy binary runs and nothing else: no shell, no scp/sftp, no access to `~/.cli-proxy-api`, `config.yaml`, `~/.ssh` or anything outside `~/cliproxyapi`. It reads only `HOME` and `PATH` from its environment and accepts exactly three commands, each field checked against an exact pattern:
+
+- `status`: prints `active=`, `binary=`, `version=`, `commit=` (the version's `COMMIT` file, or `unidentified`) and `previous=` (`.previous-binary`).
+- `deploy <fleet-8hex> <sha256> <40-hex commit>`: the commit must start with the version's 8 hex. The binary comes on stdin (at most 256 MiB, within 300 s, so a stalled upload cannot hold the lock) and must match the sha256 and start with the ELF magic. A version directory is immutable: an existing `cli-proxy-api` with a different sha256 or a `COMMIT` with a different commit is refused, an identical one is reused. The gate writes `COMMIT`, records the replaced target in `.previous-binary`, switches the symlink, restarts `cliproxyapi`, and within 30 s expects `systemctl --user is-active` to say `active` and a keyless `GET http://127.0.0.1:8317/v1/models` to answer 401 (only `is-active` when `curl` is missing). On failure it switches back, restarts and exits 3 with `deploy failed, rolled back to <previous>`.
+- `rollback`: switches to `.previous-binary` (any executable `~/cliproxyapi/<dir>/cli-proxy-api`) and stores the replaced target there, so two rollbacks toggle back; the same health check applies, and a failed one restores the replaced binary and exits 3.
+
+Anything else prints `refused: <reason>` and exits 1 without touching files. Calls are serialised with `flock` on `~/cliproxyapi/.deploy-gate.lock`, and each call appends one line (UTC time, verb, validated fields, result) to `~/cliproxyapi/deploy-gate.log`; a refused command is logged only as its first 160 characters with everything outside `[a-z0-9 -]` turned into `?`. The gate ignores SIGPIPE and SIGHUP, so a client that disconnects mid-deploy cannot stop the health check or the automatic rollback.
+
+Install once, as the proxy account (`chomamateusz-agent--proxy`, which needs lingering enabled so `/run/user/<uid>` exists for `systemctl --user`):
+
+1. `install -m 0755 scripts/fleet/deploy-gate.sh ~/cliproxyapi/deploy-gate.sh` from a reviewed checkout.
+2. Append this line to `~/.ssh/authorized_keys`, with the orchestrator's `~/.ssh/proxy-deploy_ed25519.pub` in place of the placeholder:
+
+   ```
+   from="127.0.0.1,::1",restrict,command="/home/chomamateusz-agent--proxy/cliproxyapi/deploy-gate.sh" ssh-ed25519 <orchestrator public key> orchestrator-proxy-deploy-gate
+   ```
+
+3. As the orchestrator account, accept the host key once (`ssh-keyscan 127.0.0.1 >> ~/.ssh/known_hosts`, after checking the fingerprint), because the client runs with `BatchMode=yes`; then `scripts/fleet/gate-deploy.sh --status` must print the five fields.
+
+Client usage, from the orchestrator account:
+
+- `scripts/fleet/gate-deploy.sh <path>/fleet-<8hex>/cli-proxy-api` requires the directory name to match the first eight hex digits of the revision. After the build and series checks pass, it reads the gate status again immediately before uploading and refuses if the running commit changed. After the upload it prints the gate status and exits with the gate's code (3 after an automatic rollback).
+- `scripts/fleet/gate-deploy.sh --preflight <binary>` runs the same checks without uploading. Success prints `preflight ok new=<sha> running=<sha> base=<tag> features=<n> upstream=<canonical or fixture URL>`.
+- `scripts/fleet/gate-deploy.sh --status` prints the gate status after rejecting NUL bytes and carriage returns. `--rollback` passes straight through.
+- `GATE_KEY` (default `~/.ssh/proxy-deploy_ed25519`) and `GATE_HOST` (default `chomamateusz-agent--proxy@127.0.0.1`) select the key and the account.
+
+#### Known limits
+
+- The publication lookup honors the Git account's `insteadOf` URL rewrites, including a rewrite to a mirror.
+- `origin` must have a `fleet` branch. Fetching that exact branch fails if it is absent, even if a carry ref contains the candidate.
+- The client recheck narrows but does not close the interval in which another deploy could switch the running build. Do not run concurrent deploys. Closing the interval would require a gate reinstall with a protocol that compares the expected running commit under the server lock.
+- Use a private or sticky temp parent for `TMPDIR`; a private snapshot directory cannot protect its own name in a shared writable parent that is not sticky.
+
+The server-gate tests run the Linux gate with fixture binaries, a stubbed `systemctl`, and real file locking and timeouts. On macOS, put Bash 4.4+, GNU coreutils and `flock` on `PATH` before running `bash scripts/fleet/deploy_gate_test.sh`. The test driver and deploy clients also run under Bash 3.2; the newer Bash is for the Linux gate itself.
+
 ## Usage Statistics
 
 Since v6.10.0, CLIProxyAPI and [CPAMC](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) no longer ship built-in usage statistics. If you need usage statistics, use:
