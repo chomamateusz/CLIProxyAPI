@@ -134,7 +134,7 @@ func (s *UseOrLoseSelector) sampleFor(auth *Auth, model string, now time.Time) u
 	observations := quotaObservations(auth)
 	var weekly, short useOrLoseWindow
 	fableWindow := false
-	atLimit := auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)
+	atLimit := useOrLoseQuotaAtLimit(auth, model, now)
 	creditsAvailable := false
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
 	case "claude":
@@ -189,6 +189,27 @@ func (s *UseOrLoseSelector) sampleFor(auth *Auth, model string, now time.Time) u
 		capped:  !creditsAvailable && shortActive && (short.hasUsage && short.utilisation >= capPct/100 || short.rejected),
 		atLimit: !creditsAvailable && (atLimit || weekly.atLimit(now)),
 	}, now)
+}
+
+func useOrLoseQuotaAtLimit(auth *Auth, model string, now time.Time) bool {
+	authAtLimit := auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)
+	if authAtLimit && auth.Quota.Reason == "credential_quota" {
+		return true
+	}
+	modelKey := canonicalModelLookupKey(model)
+	var latestModelRecover time.Time
+	for stateModel, state := range auth.ModelStates {
+		if state == nil || !state.Quota.Exceeded || !state.Quota.NextRecoverAt.After(now) {
+			continue
+		}
+		if modelKey != "" && modelStateLookupKey(auth, stateModel) == modelKey {
+			return true
+		}
+		if state.Quota.NextRecoverAt.After(latestModelRecover) {
+			latestModelRecover = state.Quota.NextRecoverAt
+		}
+	}
+	return authAtLimit && auth.Quota.NextRecoverAt.After(latestModelRecover)
 }
 
 func (w useOrLoseWindow) atLimit(now time.Time) bool {

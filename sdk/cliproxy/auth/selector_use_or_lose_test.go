@@ -597,3 +597,86 @@ func TestUseOrLoseSessionAffinityCap(t *testing.T) {
 		}
 	}
 }
+
+func TestUseOrLoseQuotaCooldownScope(t *testing.T) {
+	const fable = "claude-fable-5-2"
+	const haiku = "claude-haiku-5-5"
+	for _, tc := range []struct {
+		name            string
+		failedModel     string
+		credentialScope bool
+		hasHaikuState   bool
+		wantHaiku       string
+	}{
+		{name: "model", failedModel: fable, hasHaikuState: true, wantHaiku: "quota-scope-a"},
+		{name: "credential", failedModel: fable, credentialScope: true, hasHaikuState: true, wantHaiku: "quota-scope-b"},
+		{name: "model-less", wantHaiku: "quota-scope-b"},
+		{name: "model-less-with-state", hasHaikuState: true, wantHaiku: "quota-scope-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Now()
+			selector := &UseOrLoseSelector{}
+			manager := NewManager(nil, selector, nil)
+			a := useOrLoseTestAuth("quota-scope-a", now, 24*time.Hour, .7)
+			b := useOrLoseTestAuth("quota-scope-b", now, 48*time.Hour, .4)
+			if tc.hasHaikuState {
+				a.ModelStates = map[string]*ModelState{haiku: {Status: StatusActive}}
+			}
+			a = samplerRegister(t, manager, a)
+			retry := time.Hour
+			manager.MarkResult(ctx, Result{
+				AuthID: a.ID, Provider: a.Provider, Model: tc.failedModel, CredentialScope: tc.credentialScope,
+				RetryAfter: &retry, Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"},
+			})
+			a = recoveryCurrent(t, manager, a.ID)
+			if tc.credentialScope {
+				t.Run("sample-without-model-state", func(t *testing.T) {
+					if sample := selector.sampleFor(a, "claude-opus-5-5", now); !sample.atLimit {
+						t.Error("credential quota must limit a model without a state")
+					}
+				})
+			}
+			auths := []*Auth{a, b}
+			for _, pick := range []struct{ model, want string }{{haiku, tc.wantHaiku}, {fable, b.ID}} {
+				got, err := selector.pick(ctx, "claude", pick.model, auths, now)
+				if err != nil || got == nil || got.ID != pick.want {
+					t.Errorf("Pick(%s) = %q, %v; want %q", pick.model, fleetPickedID(got), err, pick.want)
+				}
+			}
+			if tc.failedModel != "" && !tc.credentialScope {
+				ctx = selectorContextForAvailableAuths(ctx, selector, "premium-writer")
+				ctx = context.WithValue(ctx, useOrLoseSelectionModelsKey{}, map[string]string{a.ID: fable + "(high)", b.ID: fable})
+				got, err := selector.pick(ctx, "claude", "premium-writer", auths, now)
+				if err != nil || got == nil || got.ID != b.ID {
+					t.Errorf("Pick(mapped Fable) = %q, %v; want %q", fleetPickedID(got), err, b.ID)
+				}
+			}
+		})
+	}
+}
+
+func TestUseOrLoseModelLessQuotaOutlastingSiblingModelQuota(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	haiku, fable := "claude-haiku-5-5", "claude-fable-5-1"
+	selector := &UseOrLoseSelector{}
+	manager := NewManager(nil, selector, nil)
+	a := samplerRegister(t, manager, useOrLoseTestAuth("quota-sibling-a", now, 24*time.Hour, .7))
+	b := useOrLoseTestAuth("quota-sibling-b", now, 48*time.Hour, .4)
+	for _, failure := range []struct {
+		model string
+		retry time.Duration
+	}{{fable, time.Hour}, {"", 5 * time.Hour}} {
+		retry := failure.retry
+		manager.MarkResult(ctx, Result{
+			AuthID: a.ID, Provider: a.Provider, Model: failure.model,
+			RetryAfter: &retry, Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"},
+		})
+	}
+	a = recoveryCurrent(t, manager, a.ID)
+	got, err := selector.pick(ctx, "claude", haiku, []*Auth{a, b}, now)
+	if err != nil || got == nil || got.ID != b.ID {
+		t.Errorf("Pick(%s) = %q, %v; want %q", haiku, fleetPickedID(got), err, b.ID)
+	}
+}
