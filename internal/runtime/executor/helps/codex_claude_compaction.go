@@ -15,13 +15,15 @@ const (
 	claudeCodeCompactionPromptTask = "Your task is to create a detailed summary of "
 	claudeCodeCompactionPromptTail = "REMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block. Tool calls will be rejected and you will fail the task."
 	claudeCodeSystemReminderPrefix = "<system-reminder>"
-	codexClaudeCompactionEffortCap = "low"
+	codexClaudeCompactionEffortCap = "high"
 )
 
 var codexEffortsWithinCompactionCap = map[string]bool{
 	"none":    true,
 	"minimal": true,
 	"low":     true,
+	"medium":  true,
+	"high":    true,
 }
 
 var codexEffortLogValues = map[string]string{
@@ -115,10 +117,10 @@ func (t *claudeCodeCompactionTurn) inspectPrompt(text string) {
 	t.hasTail = strings.HasSuffix(text, claudeCodeCompactionPromptTail)
 }
 
-// CapCodexClaudeCompactionEffortDoc exists because Codex cuts streams at 900
+// ApplyCodexClaudeCompactionLimitsDoc exists because Codex cuts streams at 900
 // seconds, a long-context summary at xhigh outlasts that, and Claude Code then
 // retries the identical compaction indefinitely.
-func CapCodexClaudeCompactionEffortDoc(doc *ojson.Doc, from sdktranslator.Format, claudePayload []byte) bool {
+func ApplyCodexClaudeCompactionLimitsDoc(doc *ojson.Doc, from sdktranslator.Format, claudePayload []byte) bool {
 	if doc == nil || !strings.EqualFold(strings.TrimSpace(from.String()), sdktranslator.FormatClaude.String()) {
 		return false
 	}
@@ -138,6 +140,21 @@ func CapCodexClaudeCompactionEffortDoc(doc *ojson.Doc, from sdktranslator.Format
 		}
 		return false
 	}
+	toolsDropped := dropCodexToolsForToollessClaudeTurn(doc, claudePayload)
+	oldEffort, capped := capCodexCompactionEffort(doc)
+	if !capped && !toolsDropped {
+		return false
+	}
+	fields := log.Fields{"model": compactionLogModel(doc), "tools_dropped": toolsDropped}
+	if capped {
+		fields["old_effort"] = oldEffort
+		fields["new_effort"] = codexClaudeCompactionEffortCap
+	}
+	log.WithFields(fields).Info("codex executor: applied Claude Code compaction limits")
+	return true
+}
+
+func capCodexCompactionEffort(doc *ojson.Doc) (string, bool) {
 	paths := []string{"reasoning.effort"}
 	if input := doc.Get("input"); input.IsArray() {
 		input.ForEach(func(index, item ojson.Result) bool {
@@ -163,15 +180,20 @@ func CapCodexClaudeCompactionEffortDoc(doc *ojson.Doc, from sdktranslator.Format
 			oldEffort = previous
 		}
 	}
-	if !capped {
+	return oldEffort, capped
+}
+
+func dropCodexToolsForToollessClaudeTurn(doc *ojson.Doc, claudePayload []byte) bool {
+	if tools := ojson.GetBytesNoCopy(claudePayload, "tools"); tools.IsArray() && len(tools.Array()) > 0 {
 		return false
 	}
-	log.WithFields(log.Fields{
-		"model":      compactionLogModel(doc),
-		"old_effort": oldEffort,
-		"new_effort": codexClaudeCompactionEffortCap,
-	}).Info("codex executor: capped Claude Code compaction reasoning effort")
-	return true
+	dropped := false
+	for _, path := range []string{"tools", "tool_choice", "parallel_tool_calls"} {
+		if doc.Get(path).Exists() && doc.Delete(path) == nil {
+			dropped = true
+		}
+	}
+	return dropped
 }
 
 func compactionLogEffort(effort string) string {
