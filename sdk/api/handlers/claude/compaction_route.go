@@ -13,11 +13,12 @@ import (
 )
 
 // claudeCodeCompactionRoutes exists because astra models can stall a Claude Code
-// compaction until the 900-second Codex stream cut, while gpt-6.1-sol at high
-// summarizes the same history in about a minute on the same ChatGPT credentials.
+// compaction until the 900-second Codex stream cut, while gpt-6.1-sol at medium
+// summarizes the same history within Claude Code's 300-second client timeout on
+// the same ChatGPT credentials.
 var claudeCodeCompactionRoutes = map[string]string{
-	"gpt-6.3-astra": "gpt-6.1-sol(high)",
-	"gpt-6-astra":   "gpt-6.1-sol(high)",
+	"gpt-6.3-astra": "gpt-6.1-sol(medium)",
+	"gpt-6-astra":   "gpt-6.1-sol(medium)",
 }
 
 func routeClaudeCodeCompaction(c *gin.Context, rawJSON []byte) []byte {

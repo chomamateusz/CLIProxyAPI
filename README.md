@@ -428,14 +428,12 @@ A `/v1/messages` request is a Claude Code compaction only when the only text in 
 
 | Requested model | Compaction runs on | Why |
 | --- | --- | --- |
-| `gpt-6.3-astra`, `gpt-6-astra` | `gpt-6.1-sol` with `reasoning.effort` `high` | Astra can stall a compaction until the 900-second Codex stream cut, after which Claude Code retries. Sol uses the same ChatGPT credentials; live probes on 2026-12-19 finished 140k and 280k input-token compactions in 53 s and 72 s, and the fleet benchmark that day measured about 101 s with 20/20 fact recall. |
-| `claude-fable-*` | the requested Fable model | The Anthropic prompt cache is per model, so switching reads the whole history cold: at 120k tokens a warm Fable read costs about $0.18 and a cold Opus or Haiku read $0.56 to $1.04. |
+| `gpt-6.3-astra`, `gpt-6-astra` | `gpt-6.1-sol` with `reasoning.effort` `medium` | Astra can stall a compaction until the 900-second Codex stream cut, after which Claude Code retries. Sol uses the same ChatGPT credentials. On 2026-12-19 cold 150k to 346k input-token compactions at `high` took 252 s to 403 s and hit Claude Code's 300-second client timeout (HTTP 499), while the fleet benchmark measured `medium` at the same 20/20 fact recall as `high` and faster. |
+| `claude-fable-*` | the requested Fable model | The Anthropic prompt cache is per model, so switching reads the whole history cold: at 120k tokens a warm Fable read costs about $0.18 and a cold read on another Claude model $0.56 to $1.04. |
 | `gemini-4-neon` | Neon | Runs through Antigravity ACP, outside this proxy. |
 | any other model | the requested model | |
 
-`claude-haiku-5-5` is never a compaction target: it is an untrusted extraction tier, it would read the cache cold and it draws on a different quota pool.
-
-The Claude handler reroutes before credential selection, and only when the client key may use both the requested and the target model and a provider serves the target; otherwise the compaction stays on the requested model. The rerouted request drops `tools` and `tool_choice`. Key policy, credential selection, cooldowns, session affinity and usage records (`model` `gpt-6.1-sol`, `reasoning_effort` `high`) all use the target model, so later turns of the session keep their own credential. `count_tokens` is not rerouted. On every Codex model a compaction's reasoning effort above `high` (`xhigh`, `max` or an unknown value) is lowered to `high`, and the executor adds no tools to a compaction that has none.
+The Claude handler reroutes before credential selection, and only when the client key may use both the requested and the target model and a provider serves the target; otherwise the compaction stays on the requested model. The rerouted request drops `tools` and `tool_choice`. Key policy, credential selection, cooldowns, session affinity and usage records (`model` `gpt-6.1-sol`, `reasoning_effort` `medium`) all use the target model, so later turns of the session keep their own credential. `count_tokens` is not rerouted. On every Codex model a compaction's reasoning effort above `medium` (`high`, `xhigh`, `max` or an unknown value) is lowered to `medium`, and the executor adds no tools to a compaction that has none.
 
 ### Build
 

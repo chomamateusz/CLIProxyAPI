@@ -26,7 +26,7 @@ import (
 
 const (
 	compactionRouteSource = "gpt-6.3-astra"
-	compactionRouteTarget = "gpt-6.1-sol(high)"
+	compactionRouteTarget = "gpt-6.1-sol(medium)"
 	compactionRouteServed = "gpt-6.1-sol"
 )
 
