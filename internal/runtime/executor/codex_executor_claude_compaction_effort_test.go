@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -216,4 +217,65 @@ func captureCodexUpstreamBody(t *testing.T, cfg *config.Config, req cliproxyexec
 		t.Fatalf("Execute: %v", errExecute)
 	}
 	return <-requests
+}
+
+func TestCodexExecutorAttributesRoutedClaudeCodeCompactionUsageToTheServedModel(t *testing.T) {
+	routed := []byte(`{"model":"gpt-6.1-sol(high)","max_tokens":64000,"stream":true,` +
+		`"thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"xhigh"},` +
+		`"messages":[{"role":"user","content":"Fix the bug."},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a.go"},{"type":"text","text":` + fmt.Sprintf("%q", claudeCodeCompactionPromptFixture) + `}]}]}`)
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			upstream := make(chan []byte, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil {
+					t.Errorf("read upstream request: %v", errRead)
+				}
+				upstream <- body
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_routed","object":"response","status":"completed","model":"gpt-6.1-sol","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"<summary>ok</summary>"}]}],"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}`+"\n\n")
+			}))
+			t.Cleanup(server.Close)
+
+			alias := t.Name()
+			capture := &codexResponseModelUsageCapture{alias: alias, records: make(chan coreusage.Record, 4)}
+			coreusage.RegisterNamedPlugin(t.Name(), capture)
+			t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{}) })
+			ctx := coreusage.WithRequestedModelAlias(context.Background(), alias)
+
+			executor := NewCodexExecutor(&config.Config{})
+			req := cliproxyexecutor.Request{Model: "gpt-6.1-sol(high)", Payload: routed}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Stream: stream}
+			if stream {
+				result, errStream := executor.ExecuteStream(ctx, codexOAuthTestAuth(server.URL), req, opts)
+				if errStream != nil {
+					t.Fatalf("ExecuteStream: %v", errStream)
+				}
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("stream chunk: %v", chunk.Err)
+					}
+				}
+			} else if _, errExecute := executor.Execute(ctx, codexOAuthTestAuth(server.URL), req, opts); errExecute != nil {
+				t.Fatalf("Execute: %v", errExecute)
+			}
+
+			body := <-upstream
+			if model := ojson.GetBytes(body, "model").String(); model != "gpt-6.1-sol" {
+				t.Fatalf("upstream model = %q, want gpt-6.1-sol; body=%s", model, body)
+			}
+			if effort := ojson.GetBytes(body, "reasoning.effort").String(); effort != "high" {
+				t.Fatalf("upstream reasoning.effort = %q, want high; body=%s", effort, body)
+			}
+			if ojson.GetBytes(body, "tools").Exists() || ojson.GetBytes(body, "tool_choice").Exists() {
+				t.Fatalf("routed compaction sent tools upstream; body=%s", body)
+			}
+			record := capture.await(t)
+			if record.Model != "gpt-6.1-sol" || record.ReasoningEffort != "high" || record.Failed {
+				t.Fatalf("usage record model = %q, effort = %q, failed = %t; want gpt-6.1-sol, high", record.Model, record.ReasoningEffort, record.Failed)
+			}
+		})
+	}
 }

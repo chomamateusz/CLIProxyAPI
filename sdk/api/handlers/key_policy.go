@@ -35,6 +35,10 @@ func GeminiCatalogModelAllowed(c *gin.Context, name string) bool {
 	return keyPolicyForGin(c).AllowsModel(strings.TrimPrefix(name, "models/"))
 }
 
+func ModelAllowedForKey(c *gin.Context, model string) bool {
+	return keyPolicyForGin(c).AllowsModel(model)
+}
+
 type clientRequestedModelContextKey struct{}
 
 func WithClientRequestedModel(ctx context.Context, model string) context.Context {

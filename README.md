@@ -422,6 +422,21 @@ oauth-excluded-models-until:
     claude-fable-*: "2026-11-08T16:00:00Z"
 ```
 
+### Claude Code compaction on Codex
+
+A `/v1/messages` request is a Claude Code compaction only when the only text in its last user message, apart from system reminders and after any tool results, is Claude Code's compaction prompt. Every other request keeps its model and payload.
+
+| Requested model | Compaction runs on | Why |
+| --- | --- | --- |
+| `gpt-6.3-astra`, `gpt-6-astra` | `gpt-6.1-sol` with `reasoning.effort` `high` | Astra can stall a compaction until the 900-second Codex stream cut, after which Claude Code retries. Sol uses the same ChatGPT credentials; live probes on 2026-12-19 finished 140k and 280k input-token compactions in 53 s and 72 s, and the fleet benchmark that day measured about 101 s with 20/20 fact recall. |
+| `claude-fable-*` | the requested Fable model | The Anthropic prompt cache is per model, so switching reads the whole history cold: at 120k tokens a warm Fable read costs about $0.18 and a cold Opus or Haiku read $0.56 to $1.04. |
+| `gemini-4-neon` | Neon | Runs through Antigravity ACP, outside this proxy. |
+| any other model | the requested model | |
+
+`claude-haiku-5-5` is never a compaction target: it is an untrusted extraction tier, it would read the cache cold and it draws on a different quota pool.
+
+The Claude handler reroutes before credential selection, and only when the client key may use both the requested and the target model and a provider serves the target; otherwise the compaction stays on the requested model. The rerouted request drops `tools` and `tool_choice`. Key policy, credential selection, cooldowns, session affinity and usage records (`model` `gpt-6.1-sol`, `reasoning_effort` `high`) all use the target model, so later turns of the session keep their own credential. `count_tokens` is not rerouted. On every Codex model a compaction's reasoning effort above `high` (`xhigh`, `max` or an unknown value) is lowered to `high`, and the executor adds no tools to a compaction that has none.
+
 ### Build
 
 Run `scripts/fleet/build.sh <dist root>` from a clean fleet checkout. The default output root is `dist`. The script verifies the upstream base, builds the Linux amd64 binary at `<dist root>/fleet-<8hex>/cli-proxy-api`, and prints its path and SHA-256 only after confirming that its embedded revision is `HEAD` and `vcs.modified=false`. `--print` shows the build command without running Go.

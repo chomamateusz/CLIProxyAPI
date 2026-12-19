@@ -89,6 +89,7 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
 	if !allowed {
 		return
 	}
+	rawJSON = routeClaudeCodeCompaction(c, rawJSON)
 
 	// Check if the client requested a streaming response.
 	streamResult := ojson.GetBytesNoCopy(rawJSON, "stream")
