@@ -6,6 +6,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
@@ -82,6 +83,12 @@ func TestCapCodexClaudeCompactionEffortDoc(t *testing.T) {
 func TestCapCodexClaudeCompactionEffortDocLogsShapeWithoutPromptText(t *testing.T) {
 	hook := logtest.NewGlobal()
 	t.Cleanup(hook.Reset)
+	previousLevel := log.GetLevel()
+	log.SetLevel(log.DebugLevel)
+	t.Cleanup(func() { log.SetLevel(previousLevel) })
+	modelRegistry := registry.GetGlobalRegistry()
+	modelRegistry.RegisterClient("compaction-log-test", "codex", []*registry.ModelInfo{{ID: "gpt-6.3-astra", Type: "codex"}})
+	t.Cleanup(func() { modelRegistry.UnregisterClient("compaction-log-test") })
 
 	midTurn := []byte(`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"},{"type":"text","text":` + compactionJSONString(compactionPromptFixture) + `}]}]}`)
 	doc := ojson.NewDocString(`{"model":"gpt-6.3-astra","reasoning":{"effort":"xhigh"}}`)
@@ -105,8 +112,8 @@ func TestCapCodexClaudeCompactionEffortDocLogsShapeWithoutPromptText(t *testing.
 		t.Fatal("extra user text must keep the effort")
 	}
 	entries := hook.AllEntries()
-	if len(entries) != 1 {
-		t.Fatalf("expected one diagnostic entry, got %d", len(entries))
+	if len(entries) != 1 || entries[0].Level != log.DebugLevel {
+		t.Fatalf("expected one debug diagnostic entry, got %+v", entries)
 	}
 	want := map[string]any{"model": "gpt-6.3-astra", "blocks": 3, "text_blocks": 2, "reminders": 0, "tool_results": 1, "other_blocks": 0, "has_prefix": true, "has_suffix": true}
 	for key, value := range want {
@@ -122,6 +129,31 @@ func TestCapCodexClaudeCompactionEffortDocLogsShapeWithoutPromptText(t *testing.
 		if strings.Contains(line, fragment) {
 			t.Fatalf("diagnostic leaks prompt text %q: %s", fragment, line)
 		}
+	}
+
+	hook.Reset()
+	arbitrary := ojson.NewDocString(`{"model":"review-model@example.invalid","reasoning":{"effort":"review-secret@example.invalid"}}`)
+	if !CapCodexClaudeCompactionEffortDoc(arbitrary, sdktranslator.FormatClaude, midTurn) {
+		t.Fatal("expected an unknown effort to be capped")
+	}
+	entry = hook.LastEntry()
+	if entry == nil || entry.Data["old_effort"] != "other" || entry.Data["model"] != "unregistered" {
+		t.Fatalf("expected sanitized fields, got %+v", hook.AllEntries())
+	}
+	line, errLine = entry.String()
+	if errLine != nil {
+		t.Fatal(errLine)
+	}
+	if strings.Contains(line, "review-") || strings.Contains(line, "example.invalid") {
+		t.Fatalf("cap log leaks request strings: %s", line)
+	}
+
+	hook.Reset()
+	if !CapCodexClaudeCompactionEffortDoc(ojson.NewDocString(`{"model":"gpt-6.3-astra","reasoning":{"effort":""}}`), sdktranslator.FormatClaude, midTurn) {
+		t.Fatal("expected an empty effort to be capped")
+	}
+	if entry = hook.LastEntry(); entry == nil || entry.Data["old_effort"] != "unset" {
+		t.Fatalf("expected old_effort unset, got %+v", hook.AllEntries())
 	}
 
 	hook.Reset()

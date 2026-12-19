@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
@@ -21,6 +22,17 @@ var codexEffortsWithinCompactionCap = map[string]bool{
 	"none":    true,
 	"minimal": true,
 	"low":     true,
+}
+
+var codexEffortLogValues = map[string]string{
+	"":        "unset",
+	"none":    "none",
+	"minimal": "minimal",
+	"low":     "low",
+	"medium":  "medium",
+	"high":    "high",
+	"xhigh":   "xhigh",
+	"max":     "max",
 }
 
 type claudeCodeCompactionTurn struct {
@@ -114,7 +126,7 @@ func CapCodexClaudeCompactionEffortDoc(doc *ojson.Doc, from sdktranslator.Format
 	if !turn.matched {
 		if turn.hasMarker {
 			log.WithFields(log.Fields{
-				"model":        doc.Get("model").String(),
+				"model":        compactionLogModel(doc),
 				"blocks":       turn.blocks,
 				"text_blocks":  turn.textBlocks,
 				"reminders":    turn.reminderBlocks,
@@ -122,7 +134,7 @@ func CapCodexClaudeCompactionEffortDoc(doc *ojson.Doc, from sdktranslator.Format
 				"other_blocks": turn.otherBlocks,
 				"has_prefix":   turn.hasHead,
 				"has_suffix":   turn.hasTail,
-			}).Info("codex executor: Claude Code compaction marker without a compaction turn shape; effort kept")
+			}).Debug("codex executor: Claude Code compaction marker without a compaction turn shape; effort kept")
 		}
 		return false
 	}
@@ -135,6 +147,7 @@ func CapCodexClaudeCompactionEffortDoc(doc *ojson.Doc, from sdktranslator.Format
 			return true
 		})
 	}
+	capped := false
 	oldEffort := ""
 	for _, path := range paths {
 		effort := doc.Get(path)
@@ -144,18 +157,34 @@ func CapCodexClaudeCompactionEffortDoc(doc *ojson.Doc, from sdktranslator.Format
 		if codexEffortsWithinCompactionCap[strings.ToLower(strings.TrimSpace(effort.String()))] {
 			continue
 		}
-		previous := strings.Clone(effort.String())
-		if doc.Set(path, codexClaudeCompactionEffortCap) == nil && oldEffort == "" {
+		previous := compactionLogEffort(effort.String())
+		if doc.Set(path, codexClaudeCompactionEffortCap) == nil && !capped {
+			capped = true
 			oldEffort = previous
 		}
 	}
-	if oldEffort == "" {
+	if !capped {
 		return false
 	}
 	log.WithFields(log.Fields{
-		"model":      doc.Get("model").String(),
+		"model":      compactionLogModel(doc),
 		"old_effort": oldEffort,
 		"new_effort": codexClaudeCompactionEffortCap,
 	}).Info("codex executor: capped Claude Code compaction reasoning effort")
 	return true
+}
+
+func compactionLogEffort(effort string) string {
+	if value, ok := codexEffortLogValues[strings.ToLower(strings.TrimSpace(effort))]; ok {
+		return value
+	}
+	return "other"
+}
+
+func compactionLogModel(doc *ojson.Doc) string {
+	model := strings.TrimSpace(doc.Get("model").String())
+	if registry.LookupModelInfo(model) == nil {
+		return "unregistered"
+	}
+	return strings.Clone(model)
 }
