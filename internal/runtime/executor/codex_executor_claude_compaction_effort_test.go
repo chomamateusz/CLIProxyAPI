@@ -1,0 +1,150 @@
+package executor
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+const claudeCodeCompactionPromptFixture = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\nYour task is to create a detailed summary of the conversation so far.\n\n<summary>\n1. Primary Request and Intent:\n</summary>\n\nREMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block. Tool calls will be rejected and you will fail the task."
+
+func claudeCodeTurnPayload(lastUserContent string, effort string) []byte {
+	payload := `{"model":"gpt-6.1-sol","max_tokens":64000,"stream":true,` +
+		`"thinking":{"type":"adaptive","display":"omitted"},` +
+		`"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},` +
+		`"output_config":{"effort":"` + effort + `"},` +
+		`"tools":[{"name":"Bash","description":"Run a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],` +
+		`"messages":[{"role":"user","content":"Fix the bug."},{"role":"assistant","content":[{"type":"text","text":"Done."}]},` +
+		`{"role":"user","content":` + lastUserContent + `}]}`
+	return []byte(payload)
+}
+
+func TestCodexExecutorCapsClaudeCodeCompactionEffort(t *testing.T) {
+	compactionString := fmt.Sprintf("%q", claudeCodeCompactionPromptFixture)
+	compactionBlocks := fmt.Sprintf(`[{"type":"text","text":%q}]`, claudeCodeCompactionPromptFixture)
+	models := []config.PayloadModelRule{{Name: "gpt-6.1-sol", Protocol: "codex"}}
+	for _, tt := range []struct {
+		name       string
+		content    string
+		effort     string
+		payload    config.PayloadConfig
+		wantEffort string
+	}{
+		{name: "compaction xhigh is capped", content: compactionString, effort: "xhigh", wantEffort: "low"},
+		{name: "compaction text block is capped", content: compactionBlocks, effort: "xhigh", wantEffort: "low"},
+		{name: "compaction medium is capped", content: compactionString, effort: "medium", wantEffort: "low"},
+		{name: "compaction low is kept", content: compactionString, effort: "low", wantEffort: "low"},
+		{
+			name:    "operator override wins over the compaction cap",
+			content: compactionString,
+			effort:  "xhigh",
+			payload: config.PayloadConfig{Override: []config.PayloadRule{
+				{Models: models, Params: map[string]any{"reasoning.effort": "high"}},
+			}},
+			wantEffort: "high",
+		},
+		{
+			name:    "operator default does not lift the compaction cap",
+			content: compactionString,
+			effort:  "xhigh",
+			payload: config.PayloadConfig{Default: []config.PayloadRule{
+				{Models: models, Params: map[string]any{"reasoning.effort": "xhigh"}},
+			}},
+			wantEffort: "low",
+		},
+		{
+			name:       "quoted prompt in a second text block keeps xhigh",
+			content:    fmt.Sprintf(`[{"type":"text","text":"analyze this quoted prompt"},{"type":"text","text":%q,"cache_control":{"type":"ephemeral"}}]`, claudeCodeCompactionPromptFixture),
+			effort:     "xhigh",
+			wantEffort: "xhigh",
+		},
+		{name: "normal turn keeps xhigh", content: `"Continue with the refactor."`, effort: "xhigh", wantEffort: "xhigh"},
+		{
+			name:       "quoted compaction prompt inside a normal turn keeps xhigh",
+			content:    fmt.Sprintf("%q", "Why does this prompt fail?\n"+claudeCodeCompactionPromptFixture),
+			effort:     "xhigh",
+			wantEffort: "xhigh",
+		},
+	} {
+		for _, useWebsocket := range []bool{false, true} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/websocket=%t/stream=%t", tt.name, useWebsocket, stream), func(t *testing.T) {
+					requests := make(chan []byte, 1)
+					completed := `{"type":"response.completed","response":{"id":"resp_compact","object":"response","status":"completed","model":"gpt-6.1-sol","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"<summary>ok</summary>"}]}]}}`
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if useWebsocket {
+							upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+							conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+							if errUpgrade != nil {
+								t.Errorf("upgrade: %v", errUpgrade)
+								return
+							}
+							defer func() {
+								if errClose := conn.Close(); errClose != nil {
+									t.Errorf("close websocket: %v", errClose)
+								}
+							}()
+							_, body, errRead := conn.ReadMessage()
+							if errRead != nil {
+								t.Errorf("read websocket request: %v", errRead)
+								return
+							}
+							requests <- body
+							if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(completed)); errWrite != nil {
+								t.Errorf("write websocket response: %v", errWrite)
+							}
+							return
+						}
+						body, errRead := io.ReadAll(r.Body)
+						if errRead != nil {
+							t.Errorf("read upstream request: %v", errRead)
+						}
+						requests <- body
+						w.Header().Set("Content-Type", "text/event-stream")
+						if _, errWrite := io.WriteString(w, "data: "+completed+"\n\n"); errWrite != nil {
+							t.Errorf("write upstream response: %v", errWrite)
+						}
+					}))
+					t.Cleanup(server.Close)
+
+					cfg := &config.Config{Payload: tt.payload}
+					var executor cliproxyauth.ProviderExecutor = NewCodexExecutor(cfg)
+					if useWebsocket {
+						executor = NewCodexWebsocketsExecutor(cfg)
+					}
+					req := cliproxyexecutor.Request{Model: "gpt-6.1-sol", Payload: claudeCodeTurnPayload(tt.content, tt.effort)}
+					opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Stream: stream}
+					auth := codexOAuthTestAuth(server.URL)
+					auth.ID = "codex-compaction-effort-test"
+					if stream {
+						result, errStream := executor.ExecuteStream(context.Background(), auth, req, opts)
+						if errStream != nil {
+							t.Fatalf("ExecuteStream: %v", errStream)
+						}
+						for chunk := range result.Chunks {
+							if chunk.Err != nil {
+								t.Fatalf("stream chunk: %v", chunk.Err)
+							}
+						}
+					} else if _, errExecute := executor.Execute(context.Background(), auth, req, opts); errExecute != nil {
+						t.Fatalf("Execute: %v", errExecute)
+					}
+					body := <-requests
+					if effort := ojson.GetBytes(body, "reasoning.effort"); effort.String() != tt.wantEffort {
+						t.Fatalf("upstream reasoning.effort = %s, want %q; body=%s", effort.Raw, tt.wantEffort, body)
+					}
+				})
+			}
+		}
+	}
+}
