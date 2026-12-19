@@ -56,9 +56,10 @@ func TestCodexExecutorCapsClaudeCodeCompactionEffort(t *testing.T) {
 		payload    config.PayloadConfig
 		wantEffort string
 	}{
-		{name: "mid-turn auto-compaction after a tool result is capped", content: midTurnCompaction, midTurn: true, effort: "xhigh", wantEffort: "high"},
-		{name: "mid-turn auto-compaction at max is capped", content: midTurnCompaction, midTurn: true, effort: "max", wantEffort: "high"},
-		{name: "mid-turn auto-compaction at high is kept", content: midTurnCompaction, midTurn: true, effort: "high", wantEffort: "high"},
+		{name: "mid-turn auto-compaction after a tool result is capped", content: midTurnCompaction, midTurn: true, effort: "xhigh", wantEffort: "medium"},
+		{name: "mid-turn auto-compaction at max is capped", content: midTurnCompaction, midTurn: true, effort: "max", wantEffort: "medium"},
+		{name: "mid-turn auto-compaction at high is capped", content: midTurnCompaction, midTurn: true, effort: "high", wantEffort: "medium"},
+		{name: "mid-turn auto-compaction at medium is kept", content: midTurnCompaction, midTurn: true, effort: "medium", wantEffort: "medium"},
 		{
 			name:       "mid-turn tool result with extra user text keeps xhigh",
 			content:    fmt.Sprintf(`[{"type":"tool_result","tool_use_id":"toolu_1","content":"hi"},{"type":"text","text":"also check this"},{"type":"text","text":%q}]`, claudeCodeCompactionPromptFixture),
@@ -67,8 +68,10 @@ func TestCodexExecutorCapsClaudeCodeCompactionEffort(t *testing.T) {
 			wantEffort: "xhigh",
 		},
 		{name: "mid-turn tool result alone keeps xhigh", content: `[{"type":"tool_result","tool_use_id":"toolu_1","content":"hi"}]`, midTurn: true, effort: "xhigh", wantEffort: "xhigh"},
-		{name: "compaction xhigh is capped", content: compactionString, effort: "xhigh", wantEffort: "high"},
-		{name: "compaction text block is capped", content: compactionBlocks, effort: "xhigh", wantEffort: "high"},
+		{name: "compaction xhigh is capped", content: compactionString, effort: "xhigh", wantEffort: "medium"},
+		{name: "compaction text block is capped", content: compactionBlocks, effort: "xhigh", wantEffort: "medium"},
+		{name: "compaction high is capped", content: compactionString, effort: "high", wantEffort: "medium"},
+		{name: "compaction max is capped", content: compactionString, effort: "max", wantEffort: "medium"},
 		{name: "compaction medium is kept", content: compactionString, effort: "medium", wantEffort: "medium"},
 		{name: "compaction low is kept", content: compactionString, effort: "low", wantEffort: "low"},
 		{
@@ -87,7 +90,7 @@ func TestCodexExecutorCapsClaudeCodeCompactionEffort(t *testing.T) {
 			payload: config.PayloadConfig{Default: []config.PayloadRule{
 				{Models: models, Params: map[string]any{"reasoning.effort": "xhigh"}},
 			}},
-			wantEffort: "high",
+			wantEffort: "medium",
 		},
 		{
 			name:       "quoted prompt in a second text block keeps xhigh",
@@ -148,8 +151,8 @@ func TestCodexExecutorSendsToollessClaudeCodeCompactionWithoutTools(t *testing.T
 						t.Fatalf("upstream %s sent for a tool-less compaction; body=%s", path, body)
 					}
 				}
-				if effort := ojson.GetBytes(body, "reasoning.effort").String(); effort != "high" {
-					t.Fatalf("upstream reasoning.effort = %q, want high", effort)
+				if effort := ojson.GetBytes(body, "reasoning.effort").String(); effort != "medium" {
+					t.Fatalf("upstream reasoning.effort = %q, want medium", effort)
 				}
 			})
 		}
@@ -220,7 +223,7 @@ func captureCodexUpstreamBody(t *testing.T, cfg *config.Config, req cliproxyexec
 }
 
 func TestCodexExecutorAttributesRoutedClaudeCodeCompactionUsageToTheServedModel(t *testing.T) {
-	routed := []byte(`{"model":"gpt-6.1-sol(high)","max_tokens":64000,"stream":true,` +
+	routed := []byte(`{"model":"gpt-6.1-sol(medium)","max_tokens":64000,"stream":true,` +
 		`"thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"xhigh"},` +
 		`"messages":[{"role":"user","content":"Fix the bug."},` +
 		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]},` +
@@ -246,7 +249,7 @@ func TestCodexExecutorAttributesRoutedClaudeCodeCompactionUsageToTheServedModel(
 			ctx := coreusage.WithRequestedModelAlias(context.Background(), alias)
 
 			executor := NewCodexExecutor(&config.Config{})
-			req := cliproxyexecutor.Request{Model: "gpt-6.1-sol(high)", Payload: routed}
+			req := cliproxyexecutor.Request{Model: "gpt-6.1-sol(medium)", Payload: routed}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Stream: stream}
 			if stream {
 				result, errStream := executor.ExecuteStream(ctx, codexOAuthTestAuth(server.URL), req, opts)
@@ -266,15 +269,15 @@ func TestCodexExecutorAttributesRoutedClaudeCodeCompactionUsageToTheServedModel(
 			if model := ojson.GetBytes(body, "model").String(); model != "gpt-6.1-sol" {
 				t.Fatalf("upstream model = %q, want gpt-6.1-sol; body=%s", model, body)
 			}
-			if effort := ojson.GetBytes(body, "reasoning.effort").String(); effort != "high" {
-				t.Fatalf("upstream reasoning.effort = %q, want high; body=%s", effort, body)
+			if effort := ojson.GetBytes(body, "reasoning.effort").String(); effort != "medium" {
+				t.Fatalf("upstream reasoning.effort = %q, want medium; body=%s", effort, body)
 			}
 			if ojson.GetBytes(body, "tools").Exists() || ojson.GetBytes(body, "tool_choice").Exists() {
 				t.Fatalf("routed compaction sent tools upstream; body=%s", body)
 			}
 			record := capture.await(t)
-			if record.Model != "gpt-6.1-sol" || record.ReasoningEffort != "high" || record.Failed {
-				t.Fatalf("usage record model = %q, effort = %q, failed = %t; want gpt-6.1-sol, high", record.Model, record.ReasoningEffort, record.Failed)
+			if record.Model != "gpt-6.1-sol" || record.ReasoningEffort != "medium" || record.Failed {
+				t.Fatalf("usage record model = %q, effort = %q, failed = %t; want gpt-6.1-sol, medium", record.Model, record.ReasoningEffort, record.Failed)
 			}
 		})
 	}

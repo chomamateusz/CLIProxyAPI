@@ -15,7 +15,7 @@ const (
 	claudeCodeCompactionPromptTask = "Your task is to create a detailed summary of "
 	claudeCodeCompactionPromptTail = "REMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block. Tool calls will be rejected and you will fail the task."
 	claudeCodeSystemReminderPrefix = "<system-reminder>"
-	codexClaudeCompactionEffortCap = "high"
+	codexClaudeCompactionEffortCap = "medium"
 )
 
 var codexEffortsWithinCompactionCap = map[string]bool{
@@ -23,7 +23,6 @@ var codexEffortsWithinCompactionCap = map[string]bool{
 	"minimal": true,
 	"low":     true,
 	"medium":  true,
-	"high":    true,
 }
 
 var codexEffortLogValues = map[string]string{
@@ -117,9 +116,9 @@ func (t *claudeCodeCompactionTurn) inspectPrompt(text string) {
 	t.hasTail = strings.HasSuffix(text, claudeCodeCompactionPromptTail)
 }
 
-// ApplyCodexClaudeCompactionLimitsDoc exists because Codex cuts streams at 900
-// seconds, a long-context summary at xhigh outlasts that, and Claude Code then
-// retries the identical compaction indefinitely.
+// ApplyCodexClaudeCompactionLimitsDoc exists because Claude Code abandons a
+// request after 300 seconds, a long-context summary above medium outlasts that,
+// and Claude Code then retries the identical compaction indefinitely.
 func ApplyCodexClaudeCompactionLimitsDoc(doc *ojson.Doc, from sdktranslator.Format, claudePayload []byte) bool {
 	if doc == nil || !strings.EqualFold(strings.TrimSpace(from.String()), sdktranslator.FormatClaude.String()) {
 		return false

@@ -54,9 +54,9 @@ func TestApplyCodexClaudeCompactionLimitsDoc(t *testing.T) {
 		t.Fatal("expected compaction effort to be capped")
 	}
 	for path, want := range map[string]string{
-		"reasoning.effort":         "high",
+		"reasoning.effort":         "medium",
 		"reasoning.summary":        "auto",
-		"input.0.reasoning.effort": "high",
+		"input.0.reasoning.effort": "medium",
 		"input.1.reasoning.effort": "minimal",
 		"input.2.reasoning.effort": "medium",
 		"input.3.reasoning.effort": "",
@@ -81,19 +81,19 @@ func TestApplyCodexClaudeCompactionLimitsDoc(t *testing.T) {
 		t.Fatalf("absent effort must not be introduced: %s", missing.Bytes())
 	}
 
-	for effort, want := range map[string]bool{"none": false, "minimal": false, "low": false, "medium": false, "high": false, "HIGH": false, "xhigh": true, "max": true, "ultra": true} {
+	for effort, want := range map[string]bool{"none": false, "minimal": false, "low": false, "medium": false, " Medium ": false, "high": true, "HIGH": true, "xhigh": true, "max": true, "ultra": true} {
 		within := ojson.NewDocString(`{"reasoning":{"effort":"` + effort + `"}}`)
 		if got := ApplyCodexClaudeCompactionLimitsDoc(within, sdktranslator.FormatClaude, compaction); got != want {
 			t.Fatalf("effort %q capped = %v, want %v", effort, got, want)
 		}
-		if wantEffort := map[bool]string{true: "high", false: effort}[want]; within.Get("reasoning.effort").String() != wantEffort {
+		if wantEffort := map[bool]string{true: "medium", false: effort}[want]; within.Get("reasoning.effort").String() != wantEffort {
 			t.Fatalf("effort %q became %q, want %q", effort, within.Get("reasoning.effort").String(), wantEffort)
 		}
 	}
 }
 
 func TestApplyCodexClaudeCompactionLimitsDocDropsInjectedToolsForToollessCompaction(t *testing.T) {
-	injected := `{"model":"gpt-6.1-sol","reasoning":{"effort":"high"},"tools":[{"type":"image_generation","output_format":"png"}],"tool_choice":"auto","parallel_tool_calls":true}`
+	injected := `{"model":"gpt-6.1-sol","reasoning":{"effort":"medium"},"tools":[{"type":"image_generation","output_format":"png"}],"tool_choice":"auto","parallel_tool_calls":true}`
 	for _, claudeTools := range []string{``, `"tools":[],`} {
 		toolless := []byte(`{` + claudeTools + `"messages":[{"role":"user","content":` + compactionJSONString(compactionPromptFixture) + `}]}`)
 		doc := ojson.NewDocString(injected)
@@ -105,7 +105,7 @@ func TestApplyCodexClaudeCompactionLimitsDocDropsInjectedToolsForToollessCompact
 				t.Fatalf("%s kept for tool-less compaction %q: %s", path, claudeTools, doc.Bytes())
 			}
 		}
-		if doc.Get("reasoning.effort").String() != "high" {
+		if doc.Get("reasoning.effort").String() != "medium" {
 			t.Fatalf("effort changed: %s", doc.Bytes())
 		}
 	}
@@ -115,7 +115,7 @@ func TestApplyCodexClaudeCompactionLimitsDocDropsInjectedToolsForToollessCompact
 		t.Fatalf("tool-less normal turn must keep injected tools: %s", normal.Bytes())
 	}
 
-	nothingToDo := ojson.NewDocString(`{"reasoning":{"effort":"high"}}`)
+	nothingToDo := ojson.NewDocString(`{"reasoning":{"effort":"medium"}}`)
 	toolless := []byte(`{"messages":[{"role":"user","content":` + compactionJSONString(compactionPromptFixture) + `}]}`)
 	if ApplyCodexClaudeCompactionLimitsDoc(nothingToDo, sdktranslator.FormatClaude, toolless) {
 		t.Fatalf("compaction already within limits must report no change: %s", nothingToDo.Bytes())
@@ -141,7 +141,7 @@ func TestApplyCodexClaudeCompactionLimitsDocLogsShapeWithoutPromptText(t *testin
 	if entry == nil || entry.Level != log.InfoLevel || entry.Message != "codex executor: applied Claude Code compaction limits" {
 		t.Fatalf("expected one info entry, got %+v", hook.AllEntries())
 	}
-	for key, want := range map[string]any{"model": "gpt-6.3-astra", "old_effort": "xhigh", "new_effort": "high", "tools_dropped": false} {
+	for key, want := range map[string]any{"model": "gpt-6.3-astra", "old_effort": "xhigh", "new_effort": "medium", "tools_dropped": false} {
 		if entry.Data[key] != want {
 			t.Fatalf("%s = %v, want %v", key, entry.Data[key], want)
 		}
@@ -188,6 +188,19 @@ func TestApplyCodexClaudeCompactionLimitsDocLogsShapeWithoutPromptText(t *testin
 	}
 	if strings.Contains(line, "review-") || strings.Contains(line, "example.invalid") {
 		t.Fatalf("cap log leaks request strings: %s", line)
+	}
+
+	hook.Reset()
+	if !ApplyCodexClaudeCompactionLimitsDoc(ojson.NewDocString(`{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}`), sdktranslator.FormatClaude, midTurn) {
+		t.Fatal("expected a high effort to be capped")
+	}
+	if entry = hook.LastEntry(); entry == nil || entry.Data["old_effort"] != "high" || entry.Data["new_effort"] != "medium" {
+		t.Fatalf("expected old_effort high and new_effort medium, got %+v", hook.AllEntries())
+	}
+
+	hook.Reset()
+	if ApplyCodexClaudeCompactionLimitsDoc(ojson.NewDocString(`{"model":"gpt-6.3-astra","reasoning":{"effort":"low"}}`), sdktranslator.FormatClaude, midTurn) || len(hook.AllEntries()) != 0 {
+		t.Fatalf("compaction at low must stay silent: %+v", hook.AllEntries())
 	}
 
 	hook.Reset()
