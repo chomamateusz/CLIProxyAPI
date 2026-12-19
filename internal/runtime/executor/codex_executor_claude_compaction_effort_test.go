@@ -29,17 +29,42 @@ func claudeCodeTurnPayload(lastUserContent string, effort string) []byte {
 	return []byte(payload)
 }
 
+func claudeCodeMidTurnPayload(lastUserContent string, effort string) []byte {
+	payload := `{"model":"gpt-6.3-astra","max_tokens":64000,"stream":true,` +
+		`"thinking":{"type":"adaptive","display":"omitted"},` +
+		`"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},` +
+		`"output_config":{"effort":"` + effort + `"},` +
+		`"tools":[{"name":"Bash","description":"Run a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],` +
+		`"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":"run echo hi"}]},` +
+		`{"role":"system","content":"# Environment"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"echo hi"}}]},` +
+		`{"role":"user","content":` + lastUserContent + `}]}`
+	return []byte(payload)
+}
+
 func TestCodexExecutorCapsClaudeCodeCompactionEffort(t *testing.T) {
 	compactionString := fmt.Sprintf("%q", claudeCodeCompactionPromptFixture)
 	compactionBlocks := fmt.Sprintf(`[{"type":"text","text":%q}]`, claudeCodeCompactionPromptFixture)
+	midTurnCompaction := fmt.Sprintf(`[{"type":"tool_result","tool_use_id":"toolu_1","content":"hi","is_error":false},{"type":"text","text":%q}]`, claudeCodeCompactionPromptFixture)
 	models := []config.PayloadModelRule{{Name: "gpt-6.1-sol", Protocol: "codex"}}
 	for _, tt := range []struct {
 		name       string
 		content    string
+		midTurn    bool
 		effort     string
 		payload    config.PayloadConfig
 		wantEffort string
 	}{
+		{name: "mid-turn auto-compaction after a tool result is capped", content: midTurnCompaction, midTurn: true, effort: "xhigh", wantEffort: "low"},
+		{name: "mid-turn auto-compaction at high is capped", content: midTurnCompaction, midTurn: true, effort: "high", wantEffort: "low"},
+		{
+			name:       "mid-turn tool result with extra user text keeps xhigh",
+			content:    fmt.Sprintf(`[{"type":"tool_result","tool_use_id":"toolu_1","content":"hi"},{"type":"text","text":"also check this"},{"type":"text","text":%q}]`, claudeCodeCompactionPromptFixture),
+			midTurn:    true,
+			effort:     "xhigh",
+			wantEffort: "xhigh",
+		},
+		{name: "mid-turn tool result alone keeps xhigh", content: `[{"type":"tool_result","tool_use_id":"toolu_1","content":"hi"}]`, midTurn: true, effort: "xhigh", wantEffort: "xhigh"},
 		{name: "compaction xhigh is capped", content: compactionString, effort: "xhigh", wantEffort: "low"},
 		{name: "compaction text block is capped", content: compactionBlocks, effort: "xhigh", wantEffort: "low"},
 		{name: "compaction medium is capped", content: compactionString, effort: "medium", wantEffort: "low"},
@@ -123,6 +148,9 @@ func TestCodexExecutorCapsClaudeCodeCompactionEffort(t *testing.T) {
 						executor = NewCodexWebsocketsExecutor(cfg)
 					}
 					req := cliproxyexecutor.Request{Model: "gpt-6.1-sol", Payload: claudeCodeTurnPayload(tt.content, tt.effort)}
+					if tt.midTurn {
+						req = cliproxyexecutor.Request{Model: "gpt-6.3-astra", Payload: claudeCodeMidTurnPayload(tt.content, tt.effort)}
+					}
 					opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Stream: stream}
 					auth := codexOAuthTestAuth(server.URL)
 					auth.ID = "codex-compaction-effort-test"

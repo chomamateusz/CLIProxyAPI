@@ -1,11 +1,14 @@
 package helps
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 const compactionPromptFixture = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\nYour task is to create a detailed summary of the conversation so far.\n\n<summary>\n1. Primary Request and Intent:\n</summary>\n\nREMINDER: Do NOT call any tools. Respond with plain text only — a <summary> block. Tool calls will be rejected and you will fail the task."
@@ -18,6 +21,8 @@ func TestIsClaudeCodeCompactionRequest(t *testing.T) {
 	}{
 		{name: "string prompt", payload: `{"messages":[{"role":"user","content":` + compactionJSONString(compactionPromptFixture) + `}]}`, want: true},
 		{name: "text block after system reminder", payload: `{"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":` + compactionJSONString("\n"+compactionPromptFixture) + `,"cache_control":{"type":"ephemeral"}}]}]}`, want: true},
+		{name: "mid-turn auto-compaction after a tool result", payload: `{"messages":[{"role":"user","content":"Fix it."},{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"ls"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"a.go","is_error":false},{"type":"text","text":` + compactionJSONString(compactionPromptFixture) + `}]}]}`, want: true},
+		{name: "mid-turn auto-compaction after parallel tool results and a reminder", payload: `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"x"}],"cache_control":{"type":"ephemeral"}},{"type":"tool_result","tool_use_id":"b","content":"y","is_error":true},{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":` + compactionJSONString(compactionPromptFixture) + `}]}]}`, want: true},
 		{name: "normal turn", payload: `{"messages":[{"role":"user","content":"Summarize the diff."}]}`},
 		{name: "prompt quoted mid message", payload: `{"messages":[{"role":"user","content":` + compactionJSONString("Look at this:\n"+compactionPromptFixture) + `}]}`},
 		{name: "prompt quoted in second text block", payload: `{"messages":[{"role":"user","content":[{"type":"text","text":"analyze this quoted prompt"},{"type":"text","text":` + compactionJSONString(compactionPromptFixture) + `,"cache_control":{"type":"ephemeral"}}]}]}`},
@@ -26,6 +31,10 @@ func TestIsClaudeCodeCompactionRequest(t *testing.T) {
 		{name: "prompt without the closing reminder", payload: `{"messages":[{"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far.\n\n<summary>\n</summary>"}]}`},
 		{name: "prompt in earlier message", payload: `{"messages":[{"role":"user","content":` + compactionJSONString(compactionPromptFixture) + `},{"role":"assistant","content":"x"},{"role":"user","content":"next"}]}`},
 		{name: "prompt in tool result", payload: `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":` + compactionJSONString(compactionPromptFixture) + `}]}]}`},
+		{name: "tool result after the prompt", payload: `{"messages":[{"role":"user","content":[{"type":"text","text":` + compactionJSONString(compactionPromptFixture) + `},{"type":"tool_result","tool_use_id":"t","content":"x"}]}]}`},
+		{name: "tool result with prompt and extra user text", payload: `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"},{"type":"text","text":"also do this"},{"type":"text","text":` + compactionJSONString(compactionPromptFixture) + `}]}]}`},
+		{name: "tool result with quoted prompt", payload: `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"},{"type":"text","text":` + compactionJSONString("Why does this fail?\n"+compactionPromptFixture) + `}]}]}`},
+		{name: "tool result with image next to the prompt", payload: `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"},{"type":"image","source":{}},{"type":"text","text":` + compactionJSONString(compactionPromptFixture) + `}]}]}`},
 		{name: "last message from assistant", payload: `{"messages":[{"role":"assistant","content":` + compactionJSONString(compactionPromptFixture) + `}]}`},
 		{name: "no messages", payload: `{}`},
 	} {
@@ -67,6 +76,57 @@ func TestCapCodexClaudeCompactionEffortDoc(t *testing.T) {
 	missing := ojson.NewDocString(`{"model":"gpt"}`)
 	if CapCodexClaudeCompactionEffortDoc(missing, sdktranslator.FormatClaude, compaction) || missing.Get("reasoning").Exists() {
 		t.Fatalf("absent effort must not be introduced: %s", missing.Bytes())
+	}
+}
+
+func TestCapCodexClaudeCompactionEffortDocLogsShapeWithoutPromptText(t *testing.T) {
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+
+	midTurn := []byte(`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"},{"type":"text","text":` + compactionJSONString(compactionPromptFixture) + `}]}]}`)
+	doc := ojson.NewDocString(`{"model":"gpt-6.3-astra","reasoning":{"effort":"xhigh"}}`)
+	if !CapCodexClaudeCompactionEffortDoc(doc, sdktranslator.FormatClaude, midTurn) {
+		t.Fatal("expected mid-turn compaction effort to be capped")
+	}
+	entry := hook.LastEntry()
+	if entry == nil || entry.Level != log.InfoLevel {
+		t.Fatalf("expected one info entry, got %+v", hook.AllEntries())
+	}
+	for key, want := range map[string]any{"model": "gpt-6.3-astra", "old_effort": "xhigh", "new_effort": "low"} {
+		if entry.Data[key] != want {
+			t.Fatalf("%s = %v, want %v", key, entry.Data[key], want)
+		}
+	}
+
+	hook.Reset()
+	quoted := []byte(`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"},{"type":"text","text":"also"},{"type":"text","text":` + compactionJSONString(compactionPromptFixture) + `}]}]}`)
+	kept := ojson.NewDocString(`{"model":"gpt-6.3-astra","reasoning":{"effort":"xhigh"}}`)
+	if CapCodexClaudeCompactionEffortDoc(kept, sdktranslator.FormatClaude, quoted) {
+		t.Fatal("extra user text must keep the effort")
+	}
+	entries := hook.AllEntries()
+	if len(entries) != 1 {
+		t.Fatalf("expected one diagnostic entry, got %d", len(entries))
+	}
+	want := map[string]any{"model": "gpt-6.3-astra", "blocks": 3, "text_blocks": 2, "reminders": 0, "tool_results": 1, "other_blocks": 0, "has_prefix": true, "has_suffix": true}
+	for key, value := range want {
+		if entries[0].Data[key] != value {
+			t.Fatalf("%s = %v, want %v", key, entries[0].Data[key], value)
+		}
+	}
+	line, errLine := entries[0].String()
+	if errLine != nil {
+		t.Fatal(errLine)
+	}
+	for _, fragment := range []string{"Your task", "CRITICAL", "REMINDER", "also"} {
+		if strings.Contains(line, fragment) {
+			t.Fatalf("diagnostic leaks prompt text %q: %s", fragment, line)
+		}
+	}
+
+	hook.Reset()
+	if CapCodexClaudeCompactionEffortDoc(ojson.NewDocString(`{"reasoning":{"effort":"xhigh"}}`), sdktranslator.FormatClaude, []byte(`{"messages":[{"role":"user","content":"Continue."}]}`)) || len(hook.AllEntries()) != 0 {
+		t.Fatalf("normal turn must stay silent: %+v", hook.AllEntries())
 	}
 }
 
