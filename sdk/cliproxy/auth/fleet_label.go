@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"strings"
+	"syscall"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
@@ -34,4 +36,22 @@ func FleetLimitsLabel(key []byte, provider, authID string) string {
 		provider = "unknown"
 	}
 	return provider + "-" + hex.EncodeToString(mac.Sum(nil))[:8]
+}
+
+func (m *Manager) fleetLogLabel(provider, authID string) string {
+	cfg, _ := m.runtimeConfig.Load().(*config.Config)
+	return FleetLimitsLabel(FleetLimitsLabelKey(cfg), strings.ToLower(strings.TrimSpace(provider)), authID)
+}
+
+// Store errors quote the credential ID or its file path, and both can contain the account email.
+func storeFailureReason(err error) string {
+	var errno syscall.Errno
+	switch {
+	case err == nil:
+		return "not committed"
+	case errors.As(err, &errno):
+		return errno.Error()
+	default:
+		return "store error"
+	}
 }

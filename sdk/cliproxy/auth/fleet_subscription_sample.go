@@ -3,12 +3,15 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 )
+
+var claudeOrganizationUUIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type paidPlanActivity int
 
@@ -31,6 +34,7 @@ type subscriptionSample struct {
 	BillingType           string
 	HasClaudeMax          *bool
 	HasClaudePro          *bool
+	organizationUUID      string
 
 	WillRenew             *bool
 	CancelsAt             time.Time
@@ -60,6 +64,7 @@ func parseSubscriptionSample(provider string, body []byte, sampledAt time.Time) 
 		sample.OrganizationType = organization.Get("organization_type").String()
 		sample.RateLimitTier = organization.Get("rate_limit_tier").String()
 		sample.BillingType = organization.Get("billing_type").String()
+		sample.organizationUUID = claudeOrganizationUUID(organization.Get("uuid"))
 		sample.HasClaudeMax = subscriptionBool(payload.Get("account.has_claude_max"))
 		sample.HasClaudePro = subscriptionBool(payload.Get("account.has_claude_pro"))
 	case "codex":
@@ -81,6 +86,14 @@ func parseSubscriptionSample(provider string, body []byte, sampledAt time.Time) 
 		return nil, fmt.Errorf("provider %s has no subscription endpoint", provider)
 	}
 	return sample, nil
+}
+
+func claudeOrganizationUUID(value ojson.Result) string {
+	id := strings.ToLower(value.String())
+	if value.Type != ojson.String || !claudeOrganizationUUIDPattern.MatchString(id) {
+		return ""
+	}
+	return id
 }
 
 func subscriptionBool(value ojson.Result) *bool {

@@ -137,7 +137,7 @@ func (m *Manager) liftObservedQuotaCooldownsLocked(a *Auth, observations []Quota
 			}
 		}
 		m.refusals.forget(a.ID, "", true)
-		log.Infof("quota cooldown lifted: auth=%s scope=credential model= reason=sample_allowed", a.ID)
+		log.Infof("quota cooldown lifted: auth=%s scope=credential model= reason=sample_allowed", m.fleetLogLabel(a.Provider, a.ID))
 	}
 	for _, model := range models {
 		state := a.ModelStates[model]
@@ -156,7 +156,7 @@ func (m *Manager) liftObservedQuotaCooldownsLocked(a *Auth, observations []Quota
 			resetModelState(state, now)
 		}
 		m.refusals.forget(a.ID, model, false)
-		log.Infof("quota cooldown lifted: auth=%s scope=model model=%s reason=sample_allowed", a.ID, model)
+		log.Infof("quota cooldown lifted: auth=%s scope=model model=%s reason=sample_allowed", m.fleetLogLabel(a.Provider, a.ID), model)
 	}
 	if a.Quota.Reason == "quota" {
 		applyCooldownFields(&a.Quota, QuotaState{})

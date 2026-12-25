@@ -33,6 +33,9 @@ type subscriptionSampleJob struct {
 	attempt  time.Time
 	failed   bool
 	inFlight bool
+
+	redeemAttempt  time.Time
+	redeemSettings autoRedeemSettings
 }
 
 type subscriptionSampler struct {
@@ -46,6 +49,8 @@ type subscriptionSampler struct {
 	workers        sync.WaitGroup
 	stagger        time.Duration
 	profileFetcher atomic.Pointer[ClaudeProfileFetcher]
+	redeems        redeemLedger
+	redeemGate     redeemGate
 }
 
 func newSubscriptionSampler(m *Manager) *subscriptionSampler {
@@ -148,6 +153,14 @@ func subscriptionSampleIntervalFor(a *Auth, now time.Time) time.Duration {
 }
 
 func (s *subscriptionSampler) nextDue(a *Auth, job *subscriptionSampleJob, now time.Time) time.Time {
+	due := s.sampleDue(a, job, now)
+	if redeem := s.redeemDue(a, job, now); !redeem.IsZero() && redeem.Before(due) {
+		return redeem
+	}
+	return due
+}
+
+func (s *subscriptionSampler) sampleDue(a *Auth, job *subscriptionSampleJob, now time.Time) time.Time {
 	if job.attempt.IsZero() {
 		return job.due
 	}
@@ -192,17 +205,28 @@ func (s *subscriptionSampler) scan(ctx context.Context, now time.Time) time.Time
 			}
 			continue
 		}
+		full := !s.sampleDue(a, job, now).After(now)
 		job.inFlight = true
-		job.attempt = now
+		if full {
+			job.attempt = now
+		}
+		job.redeemAttempt, job.redeemSettings = now, s.manager.autoRedeemSettings()
 		s.workers.Add(1)
 		go func() {
 			defer s.workers.Done()
-			sample, err := s.manager.fetchSubscriptionSample(ctx, a)
-			if err == nil && ctx.Err() == nil {
-				s.manager.applySubscriptionSample(ctx, a, sample)
+			var err error
+			if full {
+				var sample *subscriptionSample
+				sample, err = s.manager.fetchSubscriptionSample(ctx, a)
+				if err == nil && ctx.Err() == nil {
+					s.manager.applySubscriptionSample(ctx, a, sample)
+				}
 			}
 			grantErr := s.manager.sampleResetGrants(ctx, a.ID)
-			s.finish(ctx, a, job, err, grantErr)
+			if grantErr == nil {
+				s.manager.autoRedeemExpiringResets(ctx, a.ID)
+			}
+			s.finish(ctx, a, job, full, err, grantErr)
 		}()
 	}
 	for id, job := range s.jobs {
@@ -213,23 +237,26 @@ func (s *subscriptionSampler) scan(ctx context.Context, now time.Time) time.Time
 	return next
 }
 
-func (s *subscriptionSampler) finish(ctx context.Context, a *Auth, job *subscriptionSampleJob, err, grantErr error) {
+func (s *subscriptionSampler) finish(ctx context.Context, a *Auth, job *subscriptionSampleJob, full bool, err, grantErr error) {
 	defer s.notify()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	job.inFlight = false
-	job.failed = err != nil || grantErr != nil && !errors.Is(grantErr, errResetGrantNoBlock)
+	if full {
+		job.failed = err != nil || grantErr != nil && !errors.Is(grantErr, errResetGrantNoBlock)
+	}
 	if ctx.Err() != nil {
 		return
 	}
+	label := s.manager.fleetLogLabel(a.Provider, a.ID)
 	if err != nil {
-		log.Warnf("subscription sample failed: auth=%s reason=%s", a.ID, err)
+		log.Warnf("subscription sample failed: auth=%s reason=%s", label, err)
 	}
 	switch {
 	case errors.Is(grantErr, errResetGrantNoBlock):
-		log.Debugf("reset grant sample: auth=%s reason=%s", a.ID, grantErr)
+		log.Debugf("reset grant sample: auth=%s reason=%s", label, grantErr)
 	case grantErr != nil:
-		log.Warnf("reset grant sample failed: auth=%s reason=%s", a.ID, grantErr)
+		log.Warnf("reset grant sample failed: auth=%s reason=%s", label, grantErr)
 	}
 }
 
@@ -267,7 +294,7 @@ func (m *Manager) LatestSubscriptionBillingAnchor(ctx context.Context, id string
 	}
 	sample, err := m.fetchSubscriptionSample(ctx, current)
 	if err != nil {
-		log.Warnf("subscription sample failed: auth=%s reason=%s", current.ID, err)
+		log.Warnf("subscription sample failed: auth=%s reason=%s", m.fleetLogLabel(current.Provider, current.ID), err)
 		return time.Time{}
 	}
 	m.applySubscriptionSample(ctx, current, sample)
@@ -373,7 +400,7 @@ func (m *Manager) applySubscriptionSample(ctx context.Context, base *Auth, sampl
 			m.scheduler.upsertAuth(snapshot)
 		}
 		if after := FleetCredentialEndFor(snapshot, now); after.State != before.State {
-			logFleetEndTransition(snapshot, before, after, "provider sample", sample)
+			m.logFleetEndTransition(snapshot, before, after, "provider sample", sample)
 			m.wakeQuotaSampler()
 		}
 		return
@@ -383,16 +410,16 @@ func (m *Manager) applySubscriptionSample(ctx context.Context, base *Auth, sampl
 	committed, didCommit, persistCooldown, errUpdate := m.updateInternalLocked(ctx, nil, edited, updateModeReplace)
 	release()
 	if errUpdate != nil || !didCommit || committed == nil {
-		log.Warnf("failed to store provider credential end: auth=%s error=%v", base.ID, errUpdate)
+		log.Warnf("failed to store provider credential end: auth=%s reason=%s", m.fleetLogLabel(base.Provider, base.ID), storeFailureReason(errUpdate))
 		return
 	}
 	m.finishAuthUpdate(ctx, committed, persistCooldown)
-	logFleetEndTransition(committed, before, FleetCredentialEndFor(committed, now), reason, sample)
+	m.logFleetEndTransition(committed, before, FleetCredentialEndFor(committed, now), reason, sample)
 }
 
-func logFleetEndTransition(a *Auth, before, after FleetCredentialEnd, reason string, sample *subscriptionSample) {
+func (m *Manager) logFleetEndTransition(a *Auth, before, after FleetCredentialEnd, reason string, sample *subscriptionSample) {
 	fields := log.Fields{
-		"auth":        a.ID,
+		"auth":        m.fleetLogLabel(a.Provider, a.ID),
 		"reason":      reason,
 		"state_from":  string(before.State),
 		"state_to":    string(after.State),

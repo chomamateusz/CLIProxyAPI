@@ -23,6 +23,7 @@ type subscriptionUpstream struct {
 	grantStatus map[string]int
 	grantCalls  map[string]int
 	requests    []string
+	redeem      func(*http.Request) (*http.Response, error)
 	bad         atomic.Int32
 }
 
@@ -71,7 +72,11 @@ func (u *subscriptionUpstream) transport() samplerTransport {
 		grantShape := r.URL.String() == claudeResetGrantStatusEndpoint && r.Header.Get("Anthropic-Beta") == "oauth-2025-04-20" && r.Header.Get("User-Agent") == constant.ClaudeUserAgent
 		u.mu.Lock()
 		u.requests = append(u.requests, r.Method+" "+r.URL.String())
+		redeem := u.redeem
 		u.mu.Unlock()
+		if r.Method == http.MethodPost && redeem != nil {
+			return redeem(r)
+		}
 		if r.Method != http.MethodGet || !claudeShape && !codexShape && !grantShape {
 			u.bad.Add(1)
 			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Header: make(http.Header)}, nil

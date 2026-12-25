@@ -282,7 +282,7 @@ func (s *quotaSampler) finish(ctx context.Context, a *Auth, job *quotaSampleJob,
 	defer s.manager.wakeQuotaSampler()
 	if err == nil && ctx.Err() == nil {
 		if s.manager.applyQuotaSample(ctx, a, headers, started) {
-			logQuotaSample(a, headers)
+			s.manager.logQuotaSample(a, headers)
 		}
 	}
 	s.mu.Lock()
@@ -305,7 +305,7 @@ func (s *quotaSampler) finish(ctx context.Context, a *Auth, job *quotaSampleJob,
 	backoff := min(quotaSampleInterval*time.Duration(1<<min(job.failures-1, 4)), time.Hour)
 	job.next = now.Add(backoff)
 	if job.failures == 1 {
-		log.Warnf("quota sample failed: auth=%s reason=%s retry-in=%s", a.ID, err, backoff)
+		log.Warnf("quota sample failed: auth=%s reason=%s retry-in=%s", s.manager.fleetLogLabel(a.Provider, a.ID), err, backoff)
 	}
 }
 
@@ -341,7 +341,7 @@ func (m *Manager) applyQuotaSample(ctx context.Context, base *Auth, headers http
 		a.Generation++
 		if lifted {
 			if errPersist := m.persistLocked(ctx, a); errPersist != nil {
-				log.Warnf("failed to persist quota recovery: auth=%s error=%v", a.ID, errPersist)
+				log.Warnf("failed to persist quota recovery: auth=%s reason=%s", m.fleetLogLabel(a.Provider, a.ID), storeFailureReason(errPersist))
 			}
 			if m.cooldownStore != nil {
 				cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, m.cooldownStateRecordsForAuthLocked(a, now))
@@ -441,7 +441,8 @@ func (m *Manager) samplerHTTPClient(a *Auth) (*http.Client, func(), error) {
 	return client, closeIdle, nil
 }
 
-func logQuotaSample(a *Auth, headers http.Header) {
+func (m *Manager) logQuotaSample(a *Auth, headers http.Header) {
+	label := m.fleetLogLabel(a.Provider, a.ID)
 	percent := func(name string) string {
 		value, err := strconv.ParseFloat(headers.Get("Anthropic-Ratelimit-Unified-"+name+"-Utilization"), 64)
 		if err != nil {
@@ -450,8 +451,8 @@ func logQuotaSample(a *Auth, headers http.Header) {
 		return strconv.FormatFloat(value*100, 'f', 2, 64)
 	}
 	if strings.EqualFold(strings.TrimSpace(a.Provider), "claude") {
-		log.Infof("quota sampled: auth=%s 7d=%s 7d_oi=%s 5h=%s", a.ID, percent("7d"), percent("7d_oi"), percent("5h"))
+		log.Infof("quota sampled: auth=%s 7d=%s 7d_oi=%s 5h=%s", label, percent("7d"), percent("7d_oi"), percent("5h"))
 	} else {
-		log.Infof("quota sampled: auth=%s primary=%s secondary=%s", a.ID, headers.Get("X-Codex-Primary-Used-Percent"), headers.Get("X-Codex-Secondary-Used-Percent"))
+		log.Infof("quota sampled: auth=%s primary=%s secondary=%s", label, headers.Get("X-Codex-Primary-Used-Percent"), headers.Get("X-Codex-Secondary-Used-Percent"))
 	}
 }

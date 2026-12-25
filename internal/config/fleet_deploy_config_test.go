@@ -102,6 +102,9 @@ fleet-alerts:
 			if cfg.ServerID == "" || cfg.SourceHash == "" {
 				t.Fatal("expected startup to generate a server ID and report a source hash")
 			}
+			if set := cfg.Routing.UseOrLose; set.AutoRedeemExpiringResets != nil || set.AutoRedeemBeforeExpiryMinutes != 0 || set.AutoRedeemMinUsagePct != nil || set.EffectiveAutoRedeemExpiringResets() {
+				t.Fatalf("absent auto-redeem settings were materialised: %+v", set)
+			}
 			written, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)

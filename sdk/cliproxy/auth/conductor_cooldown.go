@@ -174,7 +174,14 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 	if homeSessionAliasTTL(previousCfg) != homeSessionAliasTTL(cfg) {
 		m.homeSessionAliases.clear()
 	}
+	redeemSettings := autoRedeemSettingsFor(cfg)
+	if m.subscriptionSampler != nil {
+		m.subscriptionSampler.redeemGate.set(redeemSettings.enabled)
+	}
 	m.runtimeConfig.Store(cfg)
+	if autoRedeemSettingsFor(previousCfg) != redeemSettings {
+		m.subscriptionSamplerAuthChanged()
+	}
 	clearedCooldowns := m.clearDisabledCooldownStates(cfg)
 	if clearedCooldowns && oldCooldownStore != nil {
 		m.mu.Lock()
@@ -1246,6 +1253,136 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		return nil, nil, errPersist
 	}
 	return snapshot, models, nil
+}
+
+func (m *Manager) resetQuotaCooldownsIf(ctx context.Context, authID string, allowed func(*Auth) bool) error {
+	now := time.Now()
+	releaseMutation := m.lockAuthMutation(authID)
+	defer releaseMutation()
+	m.mu.Lock()
+	auth := m.auths[authID]
+	if auth == nil || !allowed(auth) {
+		m.mu.Unlock()
+		return nil
+	}
+	trackCooldownState := m.cooldownStore != nil
+	var cooldownRecordsBefore []CooldownStateRecord
+	if trackCooldownState {
+		cooldownRecordsBefore = m.cooldownStateRecordsForAuthLocked(auth, now)
+	}
+	for _, state := range auth.ModelStates {
+		clearModelQuotaCooldown(state, now)
+	}
+	clearAuthQuotaCooldown(auth, now)
+	auth.Generation++
+	auth.UpdatedAt = now
+	snapshot := auth.Clone()
+	cooldownStateChanged := trackCooldownState && !cooldownStateRecordsEqual(cooldownRecordsBefore, m.cooldownStateRecordsForAuthLocked(auth, now))
+	errPersist := m.persistLocked(ctx, auth)
+	m.mu.Unlock()
+	releaseMutation()
+
+	m.projectQuotaRecovery(snapshot, now)
+	if m.scheduler != nil {
+		m.scheduler.upsertAuth(snapshot)
+	}
+	if cooldownStateChanged {
+		m.persistCooldownStates(context.Background())
+	}
+	return errPersist
+}
+
+func quotaCausedCooldown(quota QuotaState, lastErr *Error) bool {
+	return quota.Exceeded && !isNonQuotaChallengeReason(quota.Reason) || isQuotaCooldownResultError(lastErr)
+}
+
+func liveNonQuotaDeadline(recorded, retryAfter time.Time, quota QuotaState, lastErr *Error, now time.Time) time.Time {
+	if lastErr != nil && !isQuotaCooldownResultError(lastErr) && retryAfter.After(quota.NextRecoverAt) {
+		recorded = laterTime(recorded, retryAfter)
+	}
+	if !recorded.After(now) {
+		return time.Time{}
+	}
+	return recorded
+}
+
+func clearModelQuotaCooldown(state *ModelState, now time.Time) {
+	if state == nil {
+		return
+	}
+	if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" {
+		if shadow := state.credentialQuotaShadow; isModelStateActiveCooldown(shadow, now) {
+			*state = *shadow.cloneShallow()
+		}
+	}
+	if state.Status == StatusDisabled || !quotaCausedCooldown(state.Quota, state.LastError) {
+		return
+	}
+	until := liveNonQuotaDeadline(state.nonQuotaCooldownUntil, state.NextRetryAfter, state.Quota, state.LastError, now)
+	if until.IsZero() {
+		resetModelState(state, now)
+		return
+	}
+	applyCooldownFields(&state.Quota, QuotaState{})
+	state.Unavailable = true
+	state.Status = StatusError
+	state.NextRetryAfter = until
+	state.quotaForceCooldownUntil = time.Time{}
+	if state.forceCooldownUntil.After(until) {
+		state.forceCooldownUntil = until
+	}
+	state.credentialQuotaShadow = nil
+	state.credentialQuotaPropagated = false
+	if isQuotaCooldownResultError(state.LastError) {
+		state.LastError = nil
+		state.StatusMessage = ""
+	}
+	state.UpdatedAt = now
+}
+
+func clearAuthQuotaCooldown(auth *Auth, now time.Time) {
+	if hasUnauthorizedAuthFailure(auth) {
+		return
+	}
+	disabled := auth.Disabled || auth.Status == StatusDisabled
+	retryAfter := auth.NextRetryAfter
+	if len(auth.ModelStates) > 0 {
+		retryAfter = time.Time{}
+	}
+	until := time.Time{}
+	if auth.Unavailable {
+		until = liveNonQuotaDeadline(auth.nonQuotaCooldownUntil, retryAfter, auth.Quota, auth.LastError, now)
+	}
+	quotaCaused := quotaCausedCooldown(auth.Quota, auth.LastError)
+	if quotaCaused {
+		auth.Unavailable = disabled
+		auth.NextRetryAfter = time.Time{}
+		applyCooldownFields(&auth.Quota, QuotaState{})
+		auth.cooldownRecordedSeq = 0
+		auth.quotaForceCooldownUntil = time.Time{}
+		auth.credQuotaForceUntil = time.Time{}
+		if auth.forceCooldownUntil.After(until) {
+			auth.forceCooldownUntil = until
+		}
+	}
+	if quotaCaused || len(auth.ModelStates) > 0 {
+		updateAggregatedAvailability(auth, now)
+	}
+	if disabled {
+		return
+	}
+	if !until.IsZero() {
+		auth.Unavailable = true
+		auth.NextRetryAfter = laterTime(auth.NextRetryAfter, until)
+	}
+	if isQuotaCooldownResultError(auth.LastError) {
+		auth.LastError = nil
+		auth.StatusMessage = ""
+	}
+	if quotaCaused && auth.LastError == nil && !auth.Unavailable && !hasModelError(auth, now) {
+		auth.StatusMessage = ""
+		auth.Status = StatusActive
+	}
 }
 
 func modelsForRegisteredAuth(authID string) []string {

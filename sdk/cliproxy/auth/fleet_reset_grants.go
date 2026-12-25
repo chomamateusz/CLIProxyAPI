@@ -31,16 +31,26 @@ var (
 )
 
 type resetGrant struct {
+	id         string
 	resetsLeft int
 	startsAt   time.Time
 	endsAt     time.Time
 	clears     []string
 	paused     bool
+
+	usableNow        bool
+	useRequiresLimit bool
+	givesBackWeekly  bool
+	percentUsed      map[string]float64
 }
 
 type resetGrantSample struct {
 	SampledAt time.Time
 	grants    []resetGrant
+
+	eligible      bool
+	atLimit       bool
+	cooldownUntil time.Time
 }
 
 type resetGrantUse struct {
@@ -129,41 +139,76 @@ func parseResetGrantSample(body []byte, sampledAt time.Time) (*resetGrantSample,
 	if rawGrants.Exists() && rawGrants.Type != ojson.Null && !rawGrants.IsArray() {
 		return nil, errResetGrantPayload
 	}
-	sample := &resetGrantSample{SampledAt: sampledAt.UTC()}
+	cooldownUntil, _ := resetGrantTime(block.Get("cooldown_until"))
+	sample := &resetGrantSample{
+		SampledAt:     sampledAt.UTC(),
+		eligible:      block.Get("eligible").Type == ojson.True,
+		atLimit:       block.Get("at_limit").Type == ojson.True,
+		cooldownUntil: cooldownUntil,
+	}
 	seen := make(map[string]bool)
 	for _, raw := range rawGrants.Array() {
-		grant, id, ok := parseResetGrant(raw)
-		if !ok || seen[id] {
+		grant, ok := parseResetGrant(raw)
+		if !ok || seen[grant.id] {
 			return nil, errResetGrantPayload
 		}
-		seen[id] = true
+		seen[grant.id] = true
 		sample.grants = append(sample.grants, grant)
 	}
 	return sample, nil
 }
 
-func parseResetGrant(raw ojson.Result) (resetGrant, string, bool) {
+func parseResetGrant(raw ojson.Result) (resetGrant, bool) {
 	if !raw.IsObject() {
-		return resetGrant{}, "", false
+		return resetGrant{}, false
 	}
 	id := raw.Get("id")
 	total, totalOK := resetGrantCount(raw.Get("resets_total"))
 	left, leftOK := resetGrantCount(raw.Get("resets_left"))
 	if id.Type != ojson.String || !resetGrantIDPattern.MatchString(id.String()) || !totalOK || !leftOK || left > total {
-		return resetGrant{}, "", false
+		return resetGrant{}, false
 	}
 	startsAt, startsOK := resetGrantTime(raw.Get("starts_at"))
 	endsAt, endsOK := resetGrantTime(raw.Get("ends_at"))
 	clears, clearsOK := resetGrantWindows(raw.Get("clears"))
 	if !startsOK || !endsOK || !clearsOK {
-		return resetGrant{}, "", false
+		return resetGrant{}, false
 	}
 	for _, key := range []string{"paused", "usable_now", "use_requires_limit", "gives_back_weekly"} {
 		if !optionalJSONBool(raw.Get(key)) {
-			return resetGrant{}, "", false
+			return resetGrant{}, false
 		}
 	}
-	return resetGrant{resetsLeft: left, startsAt: startsAt, endsAt: endsAt, clears: clears, paused: raw.Get("paused").Type == ojson.True}, id.String(), true
+	return resetGrant{
+		id:               id.String(),
+		resetsLeft:       left,
+		startsAt:         startsAt,
+		endsAt:           endsAt,
+		clears:           clears,
+		paused:           raw.Get("paused").Type == ojson.True,
+		usableNow:        raw.Get("usable_now").Type == ojson.True,
+		useRequiresLimit: raw.Get("use_requires_limit").Type != ojson.False,
+		givesBackWeekly:  raw.Get("gives_back_weekly").Type == ojson.True,
+		percentUsed:      resetGrantPercentUsed(raw.Get("percent_used")),
+	}, true
+}
+
+func resetGrantPercentUsed(value ojson.Result) map[string]float64 {
+	if !value.IsObject() {
+		return nil
+	}
+	percentages := make(map[string]float64)
+	for window, used := range value.Map() {
+		if used.Type == ojson.Null {
+			continue
+		}
+		percent := used.Float()
+		if used.Type != ojson.Number || !(percent >= 0 && percent <= 100) {
+			return nil
+		}
+		percentages[window] = percent
+	}
+	return percentages
 }
 
 func resetGrantCount(value ojson.Result) (int, bool) {

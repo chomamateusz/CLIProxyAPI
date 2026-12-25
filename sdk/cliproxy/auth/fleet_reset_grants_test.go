@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -205,10 +206,16 @@ func TestResetGrantSamplerSkipsIneligibleAndKeepsLastGood(t *testing.T) {
 }
 
 func TestResetGrantPathsOnlyRead(t *testing.T) {
-	model := "fleet-reset-grants-read-only"
+	off := false
+	for name, setting := range map[string]*bool{"unset": nil, "false": &off} {
+		t.Run(name, func(t *testing.T) { testResetGrantPathsOnlyRead(t, "fleet-reset-grants-read-only-"+name, setting) })
+	}
+}
+
+func testResetGrantPathsOnlyRead(t *testing.T, model string, setting *bool) {
 	upstream := newSubscriptionUpstream()
-	upstream.set("tok-ending", claudeProfileBody("active", "2026-10-07T21:09:56Z", "claude_max"), http.StatusOK)
-	upstream.setGrants("tok-ending", resetGrantBody(resetGrantJSON("ready", 2, `["five_hour","seven_day","seven_day_overage_included"]`, `"gives_back_weekly":true,"percent_used":{"seven_day":100}`)), http.StatusOK)
+	upstream.set("tok-ending", redeemProfileBody, http.StatusOK)
+	upstream.setGrants("tok-ending", resetGrantBody(resetGrantJSON("ready", 2, `["five_hour","seven_day","seven_day_overage_included"]`, `"gives_back_weekly":true,"percent_used":{"seven_day":100},"ends_at":"`+at(time.Now().Add(10*time.Minute))+`"`)), http.StatusOK)
 	now := time.Now()
 	ending := subscriptionAuth("ending", "claude", endMetadata(now.Add(36*time.Hour), FleetEndSourceManual))
 	ending.Quota = QuotaState{ObservedAt: now, Signals: map[string]string{
@@ -217,6 +224,7 @@ func TestResetGrantPathsOnlyRead(t *testing.T) {
 		"Anthropic-Ratelimit-Unified-7d-Status":      "rejected",
 	}}
 	m := NewManager(nil, &UseOrLoseSelector{ShortWindowCapPct: 95, DrainEndingCredentials: true, DrainEndingResets: true}, nil)
+	m.SetConfig(&internalconfig.Config{Routing: internalconfig.RoutingConfig{Strategy: "use-or-lose", UseOrLose: internalconfig.UseOrLoseConfig{AutoRedeemExpiringResets: setting}}})
 	m.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
 	registerFleetEndModel(t, m, model, ending)
 	startSubscriptionSampler(t, m, upstream)
@@ -231,7 +239,12 @@ func TestResetGrantPathsOnlyRead(t *testing.T) {
 		if err := m.sampleResetGrants(context.Background(), "ending"); err != nil {
 			t.Fatal(err)
 		}
+		m.autoRedeemExpiringResets(context.Background(), "ending")
 		m.subscriptionSampler.notify()
+	}
+	current, _ := m.GetByID("ending")
+	if due := m.subscriptionSampler.redeemDue(current, &subscriptionSampleJob{}, time.Now()); !due.IsZero() {
+		t.Fatalf("redeem wake-up at %s while the setting is off", due)
 	}
 	for _, request := range upstream.seenRequests() {
 		if request != http.MethodGet+" "+claudeProfileEndpoint && request != http.MethodGet+" "+claudeResetGrantStatusEndpoint {
